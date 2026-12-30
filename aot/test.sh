@@ -10,10 +10,13 @@ native=$(sh aot/cargo.sh run --quiet --locked --example analyze -- ../build/aot/
 HOST_SUM=${native##* }
 test "${#HOST_SUM}" -eq 64
 export HOST_SUM
-CHECK=1 FRAMES=6 node aot/tests/probe.mjs \
+# Exercise both the generated scheduler and the individual slice probes.
+for field in "" 1; do
+FIELD="$field" CHECK=1 FRAMES=6 node aot/tests/probe.mjs \
  build/fixtures/raster.iso build/fixtures/raster.bin build/fixtures/dma.iso \
  build/fixtures/dual.iso build/fixtures/rewrite.iso build/aot/sum.iso \
  build/aot/branch.iso build/aot/colors.iso build/aot/audio.iso build/aot/loader.iso build/aot/dsp.iso build/aot/dspio.iso build/aot/effects.iso build/aot/capture.iso build/aot/cache.iso build/aot/event.iso
+done
 # The sum test ends on a known idle loop in the first file.
 DIAG=1 FRAMES=6 node aot/tests/probe.mjs build/aot/sum.iso |
  sh aot/cargo.sh run --quiet --locked --example locate -- ../build/aot/sum.iso |

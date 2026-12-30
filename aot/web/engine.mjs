@@ -205,7 +205,7 @@ export async function start(
   try {
     for (;;) {
       const key =
-        "boot-v10/" +
+        "boot-v11/" +
         (cartridge ? "cart-" + cartridge + "/" : "") +
         passes +
         "/" +
@@ -307,6 +307,19 @@ export async function start(
       out.set(bytes(rt, st(249), boundary));
       out.set(bytes(rt, st(250), st(12) - boundary), boundary);
     },
+    // Live transport only. The rasterizer reads VDP1 command/texture
+    // memory, VDP2 and registers. It never samples the intervening aperture.
+    publishVideo(out) {
+      const mask = rt.take_bg_dirty();
+      const plot = st(249),
+        bg = st(250) + 0x80000;
+      out.set(bytes(rt, plot, 0x80000));
+      forEachPageRun(mask, (start, len) =>
+        out.set(bytes(rt, bg + start, len), 0x100000 + start),
+      );
+      out.set(bytes(rt, bg + 0x80000, 0x1400), 0x180000);
+      return mask;
+    },
     status: () => ({
       f,
       err: st(0),
@@ -335,6 +348,24 @@ export async function start(
     },
   };
 }
+// VDP2 has 32 pages of 16 KiB. Collapse adjacent changes into one copy.
+// Limit fragmentation by copying the remaining tail on the fifth run.
+export function forEachPageRun(mask, copy) {
+  if (!mask) return;
+  if ((mask | 0) === -1) return copy(0, 0x80000);
+  let pages = mask | 0;
+  let runs = 0;
+  while (pages) {
+    const start = 31 - Math.clz32(pages & -pages);
+    const remaining = ~(pages >>> start);
+    const end =
+      ++runs === 5 ? 32 : start + 31 - Math.clz32(remaining & -remaining);
+    copy(start << 14, (end - start) << 14);
+    if (end === 32) break;
+    pages &= -1 << end;
+  }
+}
+
 export async function renderer(runtime) {
   const v = (
     await WebAssembly.instantiate(runtime, {
@@ -347,8 +378,19 @@ export async function renderer(runtime) {
   ).exports;
   const input = v.video_input(),
     output = v.pixels();
-  return function (snapshot, captured, gpu = false) {
-    bytes(v, input, snapshot.length).set(snapshot);
+  return function (snapshot, captured, gpu = false, dirty) {
+    const dst = bytes(v, input, snapshot.length);
+    if (dirty === undefined) dst.set(snapshot);
+    else {
+      dst.set(snapshot.subarray(0, 0x80000));
+      forEachPageRun(dirty, (start, len) =>
+        dst.set(
+          snapshot.subarray(0x100000 + start, 0x100000 + start + len),
+          0x100000 + start,
+        ),
+      );
+      dst.set(snapshot.subarray(0x180000), 0x180000);
+    }
     // Once copied, the producer may queue one more field during rasterization.
     captured?.();
     const size = gpu && v.gpu_field();
@@ -357,11 +399,13 @@ export async function renderer(runtime) {
         h = size & 65535;
       const buffer = v.memory.buffer;
       const words = new Uint32Array(buffer, output, 16)[15];
+      const packet = new Uint32Array(buffer, output, words);
+      const Indices = packet[227] ? Uint8Array : Uint16Array;
       return {
         w,
         h,
-        packet: new Uint32Array(buffer, output, words),
-        sprites: new Uint16Array(buffer, v.gpu_sprites(), w * h),
+        packet,
+        sprites: new Indices(buffer, v.gpu_sprites(), w * h),
         vram: new Uint8Array(buffer, input + 0x100000, 0x80000),
       };
     }
@@ -378,34 +422,8 @@ export async function renderer(runtime) {
 
 export const inspectionLimits = [480, 576, 1024, 1210];
 export function advance(rt, game, f, pad) {
-  const st = rt.stat;
   rt.input(pad, 0);
-  for (let y = 0; y < 263; y++) {
-    const steps = st(10) ? 16 : 1;
-    const budget = steps === 1 ? 1700 : 106;
-    for (let j = 0; j < steps; j++) {
-      const a = rt.prepare(0, budget, j ? 263 : y, f);
-      if (a) game.run(a);
-      if (st(10)) {
-        const b = rt.prepare(1, budget, j ? 263 : y, f);
-        if (b) game.run(b);
-      }
-    }
-    if (st(196)) {
-      const c = rt.prepare(2, 716, y, f);
-      if (c) game.run(c);
-    }
-    const fx = rt.effect_ptr();
-    if (fx) {
-      game.effects(fx);
-      rt.finish_fx();
-    }
-    if (st(236)) {
-      const d = rt.prepare(3, 850, y, f);
-      if (d) game.run(d);
-    }
-    if (st(0)) break;
-  }
+  game.field(f);
 }
 
 // Run only code produced before this pass. End and discard the entire

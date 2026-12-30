@@ -1,3 +1,4 @@
+import {forEachPageRun} from "./engine.mjs";
 // One fragment per display dot. Arithmetic stays integer until the final
 // unorm conversion. The packet layout is defined by View::packet.
 const shader = /* wgsl */ `
@@ -134,7 +135,10 @@ fn channels(c:u32)->vec3u {
     // Complex line modes arrive as already composed software pixels.
     if (info[1]==0u) {return unpack4x8unorm(info[4u+i]);}
     let line=2304u+y*3u;
-    let s=(sprites[i/2u]>>((i&1u)*16u))&65535u;
+    let eight=info[227]!=0u;
+    let shift=select(1u,2u,eight);
+    let lane=(i&select(1u,3u,eight))*select(16u,8u,eight);
+    let s=(sprites[i>>shift]>>lane)&select(65535u,255u,eight);
     let spctl=info[142];
     let kind=spctl&15u;
     let sw=(spctl&48u)==16u && kind>=2u && kind<=7u && (s&32768u)!=0u;
@@ -229,7 +233,7 @@ export async function createGpu() {
     if (frame.packet) {
       queue.writeBuffer(info, 0, frame.packet);
       queue.writeBuffer(sprites, 0, frame.sprites);
-      queue.writeBuffer(vram, 0, frame.vram);
+      forEachPageRun(frame.dirty??-1,(start,len)=>queue.writeBuffer(vram,start,frame.vram,start,len));
     } else {
       queue.writeBuffer(info, 0, new Uint32Array([frame.w, 0]));
       queue.writeBuffer(info, 16, frame.pixels);

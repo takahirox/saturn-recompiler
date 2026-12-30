@@ -21,7 +21,11 @@ const LINK: u32 = 2;
 const DIV: u32 = 3;
 const MAC: u32 = 4;
 const TRAP: u32 = 5;
-const RUN: u32 = 10;
+const PREPARE: u32 = 10;
+const STAT: u32 = 11;
+const FX_PTR: u32 = 12;
+const FINISH_FX: u32 = 13;
+const RUN: u32 = 14;
 fn mem(r: u32) -> MemArg {
     MemArg {
         offset: 4 * r as u64,
@@ -327,6 +331,50 @@ fn body(words: &[u16], n: usize) -> Function {
     w!(f;{LocalGet(BASE)} (2*n) I32Add End);
     f
 }
+// Run a field entirely inside the generated module. The runtime prepares
+// one slice at a time, so an interrupt or CPU start still affects the very
+// next slice. Local 0 is the field number. Locals 1..5 hold line, remaining
+// slices, cycle budget, event line and the register file pointer.
+fn schedule(effects: u32) -> Function {
+    let mut f = Function::new([(5, I32)]);
+    let line = 1;
+    let remaining = 2;
+    let budget = 3;
+    let event = 4;
+    let ptr = 5;
+    let run = |f: &mut Function, cpu: i32, cycles: Option<i32>| {
+        w!(f;(cpu));
+        if let Some(fixed) = cycles {
+            w!(f;(fixed))
+        } else {
+            w!(f;{LocalGet(budget)})
+        }
+        w!(f;{LocalGet(if cpu<2 {event}else{line})} {LocalGet(0)}
+            {Call(PREPARE)} {LocalTee(ptr)} {If(BlockType::Empty)}
+            {LocalGet(ptr)} {Call(RUN)} End);
+    };
+    w!(f;{Loop(BlockType::Empty)}
+       {LocalGet(line)} {LocalSet(event)}
+       (10) {Call(STAT)} {If(BlockType::Empty)}
+          (16) {LocalSet(remaining)} (106) {LocalSet(budget)}
+       Else
+          (1) {LocalSet(remaining)} (1700) {LocalSet(budget)}
+       End
+       {Loop(BlockType::Empty)});
+    run(&mut f, 0, None);
+    run(&mut f, 1, None);
+    w!(f;(263) {LocalSet(event)}
+       {LocalGet(remaining)} (1) I32Sub {LocalTee(remaining)} {BrIf(0)} End);
+    run(&mut f, 2, Some(716));
+    w!(f;{Call(FX_PTR)} {LocalTee(ptr)} {If(BlockType::Empty)}
+        {LocalGet(ptr)} {Call(effects)} {Call(FINISH_FX)} End);
+    run(&mut f, 3, Some(850));
+    w!(f;(0) {Call(STAT)} {BrIf(1)}
+       {LocalGet(line)} (1) I32Add {LocalTee(line)} (263) I32LtU {BrIf(0)}
+       End End);
+    f
+}
+
 pub fn compile(
     blocks: &[(&[u16], usize)],
     drivers: &[crate::program::Driver],
@@ -343,6 +391,9 @@ pub fn compile(
     ty.ty().function([I32, I32, I32], [I32]);
     ty.ty().function([I32], []);
     ty.ty().function([I32, I32, I32, I32, I32], [I32]);
+    ty.ty().function([I32, I32, I32, I32], [I32]);
+    ty.ty().function([], [I32]);
+    ty.ty().function([], []);
     module.section(&ty);
     let mut imports = ImportSection::new();
     imports.import(
@@ -367,6 +418,10 @@ pub fn compile(
         ("mwrite", 1),
         ("cc", 6),
         ("bad68", 2),
+        ("prepare", 7),
+        ("stat", 2),
+        ("effect_ptr", 8),
+        ("finish_fx", 9),
     ] {
         imports.import("rt", name, EntityType::Function(sig));
     }
@@ -377,6 +432,7 @@ pub fn compile(
     for _ in 0..count {
         fs.function(2);
     }
+    fs.function(5);
     fs.function(5);
     module.section(&fs);
     let mut tables = TableSection::new();
@@ -391,6 +447,7 @@ pub fn compile(
     let mut exports = ExportSection::new();
     exports.export("run", ExportKind::Func, RUN);
     exports.export("effects", ExportKind::Func, RUN + 1 + count as u32);
+    exports.export("field", ExportKind::Func, RUN + 2 + count as u32);
     module.section(&exports);
     let mut el = ElementSection::new();
     el.active(
@@ -421,6 +478,7 @@ pub fn compile(
         }
     }
     code.function(&fx_code::render(effects));
+    code.function(&schedule(RUN + 1 + count as u32));
     module.section(&code);
     module.finish()
 }

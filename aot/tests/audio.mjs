@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { Pad, PcmQueue } from "../web/engine.mjs";
+import { Pad, PcmQueue, forEachPageRun } from "../web/engine.mjs";
 import { Meter } from "./signal.mjs";
 const pad = new Pad();
 pad.update(0x800);
@@ -80,3 +80,27 @@ assert.equal(noise.report().repeat, 0);
 console.log(
   "PASS: stereo, cursor wrap, resampling, starvation, overflow, mute, resume and signal checks",
 );
+
+// All requested pages must be covered, including bit 31 and sparse runs.
+for (const mask of [
+  0,
+  -1,
+  0x55555555,
+  0x7fffffff,
+  0x80000001,
+  ...Array.from({ length: 32 }, (_, n) => 1 << n),
+]) {
+  let covered = 0,
+    last = 0,
+    runs = 0;
+  forEachPageRun(mask, (offset, bytes) => {
+    assert(offset >= last && bytes > 0 && offset + bytes <= 524288);
+    last = offset + bytes;
+    for (let pos = offset; pos < last; pos += 16384)
+      covered |= 1 << (pos >> 14);
+    runs++;
+  });
+  assert.equal(covered & mask, mask | 0);
+  assert(runs <= 5);
+}
+console.log("PASS incremental video page ranges");

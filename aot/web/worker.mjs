@@ -175,9 +175,9 @@ onmessage = async ({ data }) => {
         },
       );
     }
-    const memory = new SharedArrayBuffer(16 + engine.snapshot().length);
-    const flags = new Int32Array(memory, 0, 4),
-      video = new Uint8Array(memory, 16);
+    const memory = new SharedArrayBuffer(20 + engine.st(12));
+    const flags = new Int32Array(memory, 0, 5),
+      video = new Uint8Array(memory, 20);
     const worker = new Worker("./render.mjs", { type: "module" });
     await new Promise((ok, fail) => {
       worker.onerror = (e) => fail(Error(e.message));
@@ -246,7 +246,7 @@ onmessage = async ({ data }) => {
         slotStarts += engine.st(248);
         directPeak = Math.max(directPeak, engine.st(247));
         if (!Atomics.load(flags, 0)) {
-          engine.copyVideo(video);
+          Atomics.store(flags, 4, engine.publishVideo(video));
           // Private display metadata, outside the guest's MMIO ranges.
           video[0x1813f9] = Number(progressive);
           Atomics.store(flags, 0, 1);

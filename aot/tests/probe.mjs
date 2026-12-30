@@ -94,6 +94,10 @@ for (const filename of process.argv.slice(2)) {
         "mwrite",
         "cc",
         "bad68",
+        "prepare",
+        "stat",
+        "effect_ptr",
+        "finish_fx",
       ],
     );
     if (name === "audio.iso" || name === "effects.iso") {
@@ -253,63 +257,67 @@ for (const filename of process.argv.slice(2)) {
             : 0,
         parseInt(E.WATCH, 16) || !!E.TRACE,
       );
-    for (l = 0; l < 263; l++) {
-      if (
-        E.CHECK &&
-        name === "event.iso" &&
-        f === 0 &&
-        (l === 224 || l === 225)
-      )
-        assert.equal(read(0x6004200), l === 224 ? 0 : 0x12345678);
-      const steps = st(10) ? +(E.STEPS || 16) : 1;
-      for (let j = 0; j < steps; j++) {
-        const a = rt.prepare(
-          0,
-          E.IRQ && +E.IRQ == f && (l === 224 || l === 0)
-            ? 210
-            : +(E.CYCLES || 1700) / steps,
-          j ? 263 : l,
-          f,
-        );
-        if (a) g.run(a);
-        if (E.IRQ && f == +E.IRQ && (l === 0 || l === 224))
-          console.log(l, [...new Set(trace().slice(-60))].join(" "));
-        if (st(10)) {
-          const b = rt.prepare(1, 1700 / steps, j ? 263 : l, f);
-          if (b) g.run(b);
-        }
-      }
-      if (st(196)) {
-        let t = rt.prepare(2, 716, l, f);
-        if (t) g.run(t);
-      }
-      const fx = rt.effect_ptr();
-      if (fx) {
-        g.effects(fx);
-        rt.finish_fx();
-      }
-      if (st(236)) {
-        const d = rt.prepare(3, 850, l, f);
-        if (d) g.run(d);
-      }
-      if (E.EVENT && last !== st(14)) {
-        let delta = st(14) - last;
-        last = st(14);
-        if (f >= +E.EVENT)
-          console.log(
-            f,
-            l,
-            trace().slice(-delta).join(" "),
-            st(196),
-            hex(st(1)),
-          );
-      }
-      if (E.SAMPLE) {
-        let pc = hex(st(1));
-        counts.set(pc, 1 + (counts.get(pc) || 0));
-      }
+    if (E.FIELD) {
+      g.field(f);
       if (st(0)) break outer;
-    }
+    } else
+      for (l = 0; l < 263; l++) {
+        if (
+          E.CHECK &&
+          name === "event.iso" &&
+          f === 0 &&
+          (l === 224 || l === 225)
+        )
+          assert.equal(read(0x6004200), l === 224 ? 0 : 0x12345678);
+        const steps = st(10) ? +(E.STEPS || 16) : 1;
+        for (let j = 0; j < steps; j++) {
+          const a = rt.prepare(
+            0,
+            E.IRQ && +E.IRQ == f && (l === 224 || l === 0)
+              ? 210
+              : +(E.CYCLES || 1700) / steps,
+            j ? 263 : l,
+            f,
+          );
+          if (a) g.run(a);
+          if (E.IRQ && f == +E.IRQ && (l === 0 || l === 224))
+            console.log(l, [...new Set(trace().slice(-60))].join(" "));
+          if (st(10)) {
+            const b = rt.prepare(1, 1700 / steps, j ? 263 : l, f);
+            if (b) g.run(b);
+          }
+        }
+        if (st(196)) {
+          let t = rt.prepare(2, 716, l, f);
+          if (t) g.run(t);
+        }
+        const fx = rt.effect_ptr();
+        if (fx) {
+          g.effects(fx);
+          rt.finish_fx();
+        }
+        if (st(236)) {
+          const d = rt.prepare(3, 850, l, f);
+          if (d) g.run(d);
+        }
+        if (E.EVENT && last !== st(14)) {
+          let delta = st(14) - last;
+          last = st(14);
+          if (f >= +E.EVENT)
+            console.log(
+              f,
+              l,
+              trace().slice(-delta).join(" "),
+              st(196),
+              hex(st(1)),
+            );
+        }
+        if (E.SAMPLE) {
+          let pc = hex(st(1));
+          counts.set(pc, 1 + (counts.get(pc) || 0));
+        }
+        if (st(0)) break outer;
+      }
     if (meter && st(224))
       meter.add(new Int16Array(rt.memory.buffer, st(199), st(224)));
     if (E.DRAW && f % +E.DRAW == 0) {
@@ -371,7 +379,7 @@ for (const filename of process.argv.slice(2)) {
     size,
     elapsed + "ms",
     f,
-    l,
+    E.FIELD ? "field" : l,
     ms + "ms",
     "err",
     st(0),
@@ -561,6 +569,12 @@ for (const filename of process.argv.slice(2)) {
         assert.equal(read(0x6004100), 0x1a987290);
         break;
       case "colors.iso":
+        assert.equal(rt.take_bg_dirty(), -1);
+        assert.equal(rt.take_bg_dirty(), 0);
+        rt.write(0x25e03ffe, 0x12345678, 4);
+        rt.write(0x25efffff, 255, 1);
+        assert.equal(rt.take_bg_dirty() >>> 0, 0x80000003);
+        assert.equal(rt.take_bg_dirty(), 0);
         assert.equal(read(0x25e08000), 0x001f001f);
         assert.equal(read(0x25e08004), 0x7c007c00);
         break;

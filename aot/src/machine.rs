@@ -60,6 +60,7 @@ pub struct Machine {
     pub dsp: crate::dsp::Dsp,
     pub revision: u32,
     pub slot: crate::cartridge::Slot,
+    pub dirty_bg: u32,
     pub audio: crate::sound::Audio,
     pub driver: usize,
     pub sound: bool,
@@ -615,6 +616,7 @@ impl Machine {
             dsp: Default::default(),
             revision: 0,
             slot: Default::default(),
+            dirty_bg: u32::MAX,
             driver: 0,
             done: [0; 3],
             audio: Default::default(),
@@ -788,6 +790,13 @@ impl Machine {
             }
             set(&mut self.ram, o, v, s);
             return;
+        }
+        // Track every bus writer, including both DMA controllers and the
+        // DSP. The producer consumes these bits only for published fields.
+        if (VDP2..CRAM).contains(&o) {
+            let first = (o - VDP2) >> 14;
+            let last = (o - VDP2 + s as usize - 1) >> 14;
+            self.dirty_bg |= (1 << first) | (1 << last.min(31));
         }
         if self.active == 3 {
             if (LOW..SCU).contains(&o) {

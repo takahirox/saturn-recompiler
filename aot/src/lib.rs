@@ -135,6 +135,10 @@ pub fn write(a: u32, v: u32, s: u32) {
     with(|m| m.write(a, v, s))
 }
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
+pub fn take_bg_dirty() -> u32 {
+    with(|m| std::mem::take(&mut m.dirty_bg))
+}
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub fn select_cartridge(kind: u32) -> u32 {
     with(|m| m.slot.select(kind) as u32)
 }

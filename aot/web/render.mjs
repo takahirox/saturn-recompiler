@@ -28,17 +28,19 @@ async function display(canvas, runtime, software) {
     }
   }
   const ctx = canvas.getContext("2d", { alpha: false });
-  if (!ctx) throw Error("Cannot initialize the display. Reload with ?video=software.");
+  if (!ctx)
+    throw Error("Cannot initialize the display. Reload with ?video=software.");
   return {
     gpu: false,
-    show: ({ pixels, w, h }) => ctx.putImageData(new ImageData(pixels, w, h), 0, 0),
+    show: ({ pixels, w, h }) =>
+      ctx.putImageData(new ImageData(pixels, w, h), 0, 0),
   };
 }
 
 onmessage = async ({ data: { runtime, memory, canvas, software } }) => {
   const draw = await renderer(runtime);
-  const flags = new Int32Array(memory, 0, 4),
-    data = new Uint8Array(memory, 16);
+  const flags = new Int32Array(memory, 0, 5),
+    data = new Uint8Array(memory, 20);
   const output = await display(canvas, runtime, software);
   postMessage("ready");
   // A posted task gives OffscreenCanvas a presentation opportunity between
@@ -46,9 +48,17 @@ onmessage = async ({ data: { runtime, memory, canvas, software } }) => {
   const tasks = new MessageChannel();
   tasks.port1.onmessage = pump;
   const captured = () => Atomics.store(flags, 0, 0);
+  let pending = -1;
   function pump() {
     Atomics.wait(flags, 0, 0);
-    const frame = draw(data, captured, output.gpu);
+    const dirty = Atomics.load(flags, 4);
+    const frame = draw(data, captured, output.gpu, dirty);
+    // Keep changes from intervening software fields for the next GPU draw.
+    pending |= dirty;
+    if (frame.packet) {
+      frame.dirty = pending;
+      pending = 0;
+    }
     if (canvas.width !== frame.w || canvas.height !== frame.h) {
       canvas.width = frame.w;
       canvas.height = frame.h;

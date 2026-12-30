@@ -711,7 +711,8 @@ impl View<'_> {
                         let end = mode & 128 == 0 && kind < 4;
                         let mut scanned = [0u16; 256];
                         let mut ends = [0u8; 256];
-                        let mut plot = |i: i32,
+                        let mut plot = |out: &mut [u16],
+                                        i: i32,
                                         j: i32,
                                         mut tx: usize,
                                         mut ty: usize,
@@ -850,7 +851,7 @@ impl View<'_> {
                                         2 => ((n - i, n), (n, n)),
                                         _ => ((0, n), (n - i, n)),
                                     };
-                                    plot(x, y, 0, 0, u, v)
+                                    plot(out, x, y, 0, 0, u, v)
                                 }
                             }
                         } else if kind == 4 || tw * th > 0 {
@@ -858,6 +859,11 @@ impl View<'_> {
                                 // VDP1 draws corresponding points on AD and BC as a sequence of
                                 // textured lines. This also covers skewed and degenerate quads.
                                 let [a, b, c, d] = points;
+                                let format = mode >> 3 & 7;
+                                let indexed = eight
+                                    && kind == 2
+                                    && (2..=4).contains(&format)
+                                    && mode & 0x500 == 0;
                                 let n = distance(a, d).max(distance(b, c));
                                 for j in 0..=n {
                                     let p = lerp(a, d, j, n);
@@ -873,6 +879,61 @@ impl View<'_> {
                                         sample_axis(j as usize, n as usize + 1, th, cmd & 32 != 0)
                                     };
                                     if p.1.max(q.1) < 0 || p.1.min(q.1) > sys.1 {
+                                        continue;
+                                    }
+                                    // Indexed output needs no color math. For rows
+                                    // without an end-code counter, sample each texel
+                                    // once even when it covers a diagonal bridge.
+                                    if indexed && (!end || hss && m + 1 < tw as i32) {
+                                        let row = src
+                                            + (if cmd & 32 == 0 { ty } else { th - 1 - ty }) * tw;
+                                        let mask = ((1u16 << (4 + format)) - 1) as u8;
+                                        let flip = cmd & 16 != 0;
+                                        let write = |x: i32, y: i32, v: u8| {
+                                            if (0..=sys.0).contains(&x) && (0..=sys.1).contains(&y)
+                                            {
+                                                Some((y as usize * w + x as usize, u16::from(v)))
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                        let mut prev = p;
+                                        for i in 0..=m {
+                                            let (x, y) = lerp(p, q, i, m);
+                                            let u = sample_column(
+                                                i as usize,
+                                                m as usize + 1,
+                                                tw,
+                                                flip,
+                                                hss,
+                                                odd,
+                                            );
+                                            let texel = self.0[(row
+                                                + if flip { tw - 1 - u } else { u })
+                                                & 0x7ffff];
+                                            let key = texel & mask;
+                                            if (!end || texel != 255)
+                                                && (key != 0 || mode & 64 != 0)
+                                            {
+                                                let color = key | (color as u8 & !mask);
+                                                if x != prev.0 && y != prev.1 {
+                                                    let bridge = if (q.0 > p.0) == (q.1 > p.1) {
+                                                        (prev.0, y)
+                                                    } else {
+                                                        (x, prev.1)
+                                                    };
+                                                    if let Some((k, v)) =
+                                                        write(bridge.0, bridge.1, color)
+                                                    {
+                                                        out[k] = v;
+                                                    }
+                                                }
+                                                if let Some((k, v)) = write(x, y, color) {
+                                                    out[k] = v;
+                                                }
+                                            }
+                                            prev = (x, y);
+                                        }
                                         continue;
                                     }
                                     let mut prev = p;
@@ -898,9 +959,9 @@ impl View<'_> {
                                             } else {
                                                 (x, prev.1)
                                             };
-                                            plot(u, v, tx, ty, (i, m), (j, n));
+                                            plot(out, u, v, tx, ty, (i, m), (j, n));
                                         }
-                                        plot(x, y, tx, ty, (i, m), (j, n));
+                                        plot(out, x, y, tx, ty, (i, m), (j, n));
                                         prev = (x, y);
                                     }
                                 }
@@ -939,6 +1000,7 @@ impl View<'_> {
                                             return;
                                         }
                                         plot(
+                                            out,
                                             i,
                                             j,
                                             sample_column(
@@ -1058,6 +1120,7 @@ impl View<'_> {
         let mut len = 4096;
         let mosaic = self.reg(0x22);
         let line_color = self.reg(0xe8) & 15;
+        p[227] = (self.reg(0x200) & 1) as u32;
         p[224] = line_color as u32;
         p[225] = (self.reg(0x10e) & 31) as u32;
         if line_color != 0 {
@@ -1638,7 +1701,16 @@ pub fn render() -> u32 {
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub fn gpu_field() -> u32 {
     RASTER.with_borrow_mut(|r| {
-        View(&r.data).draw_field(&mut r.frame, &mut r.sprite, &mut r.fields, true)
+        let size = View(&r.data).draw_field(&mut r.frame, &mut r.sprite, &mut r.fields, true);
+        // Only the transport copy is packed. Interlace history remains
+        // full width and sprites() clears the raster on the next draw.
+        if size != 0 && r.frame[227] != 0 {
+            let dots = (size >> 16) * (size & 65535);
+            for i in 0..dots as usize / 2 {
+                r.sprite[i] = r.sprite[i * 2] | (r.sprite[i * 2 + 1] << 8);
+            }
+        }
+        size
     })
 }
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -1696,6 +1768,46 @@ mod accuracy {
         let mut frame = vec![0; 320 * 224];
         View(data).draw(&mut frame, &mut vec![0; 320 * 224]);
         frame
+    }
+    #[test]
+    fn indexed_quads_match_full_clip_path() {
+        let mut d = vec![0; VIDEO_BYTES];
+        wr(&mut d, V + 0x200, 1);
+        wr(&mut d, 6, 0xc0);
+        wr(&mut d, 8, 128);
+        wr(&mut d, 10, 0x401);
+        wr(&mut d, 32, 0x8000);
+        for (i, b) in d[1024..1056].iter_mut().enumerate() {
+            *b = if i % 6 == 0 { 255 } else { (i * 16) as u8 };
+        }
+        for flip in [0, 16, 32, 48] {
+            wr(&mut d, 0, 2 | flip);
+            for fmt in 2u16..=4 {
+                for flags in [0x1000u16, 0x1040, 0x1080, 0x80, 0xc0] {
+                    for (i, points) in [
+                        [-2, 9, 6, -2, 29, 8, 1, 6],
+                        [12, 1, 1, 8, 40, 7, 3, 2],
+                        [2, 3, 2, 3, 2, 3, 2, 3],
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        for (j, &x) in points.iter().enumerate() {
+                            wr(&mut d, 12 + 2 * j, x as u16);
+                        }
+                        let mut compare = |user: u16| {
+                            let mut output = [0; 32 * 12];
+                            wr(&mut d, 4, flags | (fmt << 3) | user);
+                            View(&d).sprites(&mut output, 32, 12);
+                            output
+                        };
+                        // A full-surface user clip is a no-op that forces the
+                        // general rasterizer, including the end-code counter.
+                        assert_eq!(compare(0), compare(0x400), "case {i} mode {flags:x}");
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn gpu_scanline_tables_share_a_packet_with_rotation_samples() {

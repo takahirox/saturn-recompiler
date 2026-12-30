@@ -134,6 +134,7 @@ try {
       reg(0x10e, 0x0514);
       reg(0xf0, 0x0707);
       reg(0xf8, 0x0305);
+      const original = input.slice();
       const count = 48;
       try {
         for (let i = 0; i < count; i++) {
@@ -148,7 +149,17 @@ try {
           reg(0xd0, i % 3 === 0 ? 0x3020 : 0);
           reg(0xec, [0, 3, 0x203, 0x103, 0x43][i % 5]);
           reg(0xe8, i % 4);
-          const frame = draw(input, null, true);
+          reg(0x200, i % 3 === 1 ? 1 : 0);
+          // Only update the affected VDP2 pages after the first field.
+          const page = i % 32;
+          input.fill(
+            i * 5,
+            0x100000 + page * 16384,
+            0x100000 + (page + 1) * 16384,
+          );
+          const dirty = i ? 1 << page : -1;
+          const frame = draw(input, null, true, dirty);
+          frame.dirty = dirty;
           if (!frame.packet) throw Error("Software field " + i);
           try {
             await gpu.verify(frame, reference(input).pixels);
@@ -157,6 +168,7 @@ try {
           }
         }
         if (bench) {
+          input.set(original);
           // Compare the software-composed upload with shader composition.
           // The same WebGPU target and queue drain cadence apply to both.
           data.setUint16(0, 0x8000);
