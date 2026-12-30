@@ -1054,9 +1054,22 @@ impl View<'_> {
         let tall = h >= 448;
         // The shader needs the format and the eight priority/ratio
         // selectors, not a 65,536-entry expansion of all sprite values.
-        let rot = 4096;
-        p[..rot].fill(0);
-        let mut len = rot;
+        p[..4096].fill(0);
+        let mut len = 4096;
+        let mosaic = self.reg(0x22);
+        let line_color = self.reg(0xe8) & 15;
+        p[224] = line_color as u32;
+        p[225] = (self.reg(0x10e) & 31) as u32;
+        if line_color != 0 {
+            p[226] = len as u32;
+            let addr = (self.reg(0xa8) & 7) * 0x20000 + self.reg(0xaa) * 2;
+            let stride = if self.reg(0xa8) & 0x8000 != 0 { 2 } else { 0 };
+            for y in 0..h {
+                let sy = y >> usize::from(tall);
+                p[len + y] = self.palette(self.vram(addr + sy * stride) & 2047);
+            }
+            len += h;
+        }
         let ctl = self.reg(0xec);
         let offset = |n| (((self.reg(n) as i16) << 7) >> 7) as u32;
         p[..16].copy_from_slice(&[
@@ -1074,7 +1087,7 @@ impl View<'_> {
             offset(0x11a),
             offset(0x11c),
             offset(0x11e),
-            rot as u32,
+            0,
             0,
         ]);
         for (i, l) in layers.iter().enumerate() {
@@ -1112,13 +1125,35 @@ impl View<'_> {
                     self.reg(l.map_register + 2),
                     ratio,
                     0,
-                    0,
-                    0,
+                    l.vc.map_or(0, |(base, stride)| base | (stride << 24)),
+                    if mosaic & (1 << l.index) != 0 {
+                        mosaic >> 8
+                    } else {
+                        0
+                    },
                 ]
                 .map(|x| x as u32),
             );
+            // Expand the scroll table once per scanline. Reuse the same
+            // fixed-point decoding as software, including fractional carries.
+            if l.index < 2 && self.reg(0x9a) >> (8 * l.index) & 14 != 0 {
+                p[n + 21] = len as u32;
+                for y in 0..h {
+                    let mut row = *l;
+                    self.scroll_line(&mut row, y);
+                    p[len..len + 4].copy_from_slice(&[
+                        (row.scroll[0] * 256 + row.fraction[0]) as u32,
+                        (row.scroll[1] * 256 + row.fraction[1]) as u32,
+                        row.scale[0] as u32,
+                        row.scale[1] as u32,
+                    ]);
+                    len += 4;
+                }
+            }
             if l.index == 4 {
                 let stride = w >> usize::from(wide);
+                let rot = len;
+                p[14] = rot as u32;
                 len += stride * (h >> usize::from(tall));
                 for (line, row) in p[rot..len].chunks_exact_mut(stride).enumerate() {
                     self.rotation_row(line, l, row);
@@ -1269,11 +1304,10 @@ impl View<'_> {
         let h = [224, 240, 256, 224][tv >> 4 & 3] * if tv & 192 == 192 { 2 } else { 1 };
         if gpu
             && (tv & 0x8000 == 0
-                || self.reg(0x22) & 31 != 0
-                || self.reg(0x9a) & 0xf0f != 0
-                || self.reg(0xe0) & 0x30 == 0x10
-                || self.reg(0xe8) & 0x1f != 0
-                || (self.reg(0xb0) & 3 == 3 && self.reg(0xd6) & 0xaa != 0))
+                || (self.reg(0x20) & 16 != 0
+                    && (self.reg(0x22) & 16 != 0
+                        || self.reg(0xe8) & 16 != 0
+                        || (self.reg(0xb0) & 3 == 3 && self.reg(0xd6) & 0xaa != 0))))
         {
             return 0;
         }
@@ -1662,6 +1696,41 @@ mod accuracy {
         let mut frame = vec![0; 320 * 224];
         View(data).draw(&mut frame, &mut vec![0; 320 * 224]);
         frame
+    }
+    #[test]
+    fn gpu_scanline_tables_share_a_packet_with_rotation_samples() {
+        let mut d = vec![0; VIDEO_BYTES];
+        for (reg, value) in [
+            (0, 0x81e3),
+            (0x20, 0x13),
+            (0xf8, 0x0305),
+            (0xfc, 1),
+            (0x9a, 0x0f0f),
+            (0xa2, 0x900),
+            (0x9e, 0x800),
+            (0xe8, 1),
+        ] {
+            wr(&mut d, V + reg, value);
+        }
+        wr(&mut d, BG + 0x1200, 2);
+        wr(&mut d, BG + 0x1202, 0x8000);
+        let mut frame = vec![0; 704 * 512];
+        let mut sprites = vec![0; 704 * 512];
+        let size = View(&d).draw_field(&mut frame, &mut sprites, &mut Fields::default(), true);
+        assert_eq!(size, (704 << 16) | 512);
+        assert_eq!(frame[226], 4096);
+        assert_eq!(frame[16 + 21], 4096 + 512);
+        assert_eq!(frame[4096 + 512], 2 * 256 + 128);
+        assert_eq!(frame[16 + 22], (8 << 24) + 0x1000);
+        assert_eq!(frame[40 + 22], (8 << 24) + 0x1004);
+        assert_eq!(frame[14], 4096 + 512 + 2 * 512 * 4);
+        assert_eq!(frame[15], frame[14] + 352 * 256);
+        // Rotation line color can depend on coefficient bits at each dot.
+        wr(&mut d, V + 0xe8, 16);
+        assert_eq!(
+            View(&d).draw_field(&mut frame, &mut sprites, &mut Fields::default(), true),
+            0
+        );
     }
     #[test]
     fn coefficient_switch_and_line_color_follow_the_dot() {

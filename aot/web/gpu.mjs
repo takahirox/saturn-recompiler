@@ -21,14 +21,14 @@ fn rgb(c:u32) -> u32 {
     let x = ((c & 31u)<<3u) | ((c & 992u)<<6u) | ((c & 31744u)<<9u);
     return 0xff000000u | x | ((x>>5u) & 0x070707u);
 }
-fn hidden(ctrl:u32, x:u32, line:u32) -> bool {
+fn hidden(ctrl:u32, x:u32, line:u32, sw:bool) -> bool {
     let both = (ctrl & 128u) != 0u;
     if ((ctrl & 42u) == 0u) { return both; }
     for (var j=0u; j<3u; j++) {
         let rule = ctrl >> (2u*j);
         if ((rule & 2u)==0u) {continue;}
         let bounds = info[line+j];
-        let inside = j<2u && x>=(bounds&65535u) && x<=(bounds>>16u);
+        let inside = select(x>=(bounds&65535u) && x<=(bounds>>16u), sw, j==2u);
         if ((inside != ((rule&1u)!=0u)) != both) {return !both;}
     }
     return both;
@@ -40,8 +40,25 @@ fn screen(n:u32, x:u32, y:u32) -> u32 {
         return info[info[14]+(y>>dy)*(info[0]>>dx)+(x>>dx)];
     }
     let format=info[n+3u];
-    var u=(info[n+13u]+x*info[n+15u])>>8u;
-    var v=(info[n+14u]+y*info[n+16u])>>8u;
+    let rows=info[n+21u];
+    let r=select(n+13u,rows+y*4u,rows!=0u);
+    let vc=info[n+22u];
+    let mosaic=info[n+23u];
+    var sx=x;
+    var sy=y;
+    if (mosaic!=0u) {
+        sx-=sx%((mosaic&15u)+1u);
+        sy-=sy%((mosaic>>4u)+1u);
+    }
+    let fx=info[r];
+    var fy=info[r+1u]+sy*info[r+3u];
+    if (vc!=0u) {
+        let cell=(sx+((fx>>8u)&7u))>>3u;
+        let addr=(vc&0xffffffu)+cell*(vc>>24u);
+        fy+=((word(addr)&2047u)<<8u)+(word(addr+2u)>>8u);
+    }
+    var u=(fx+sx*info[r+2u])>>8u;
+    var v=fy>>8u;
     var base=0u;
     var palette=0u;
     var dot=0u;
@@ -119,12 +136,14 @@ fn channels(c:u32)->vec3u {
     let line=2304u+y*3u;
     let s=(sprites[i/2u]>>((i&1u)*16u))&65535u;
     let spctl=info[142];
+    let kind=spctl&15u;
+    let sw=(spctl&48u)==16u && kind>=2u && kind<=7u && (s&32768u)!=0u;
     let direct=(spctl&15u)<8u && (s&32768u)!=0u && (spctl&32u)!=0u;
     let value=select(s,0u,direct);
     let id=(value>>info[137])&info[138];
     let ratio=(value>>info[139])&info[140];
     let key=((value&info[141])+info[143])&2047u;
-    var priority=select(info[144u+id],0u,s==0u || hidden(info[4],x,line));
+    var priority=select(info[144u+id],0u,s==0u || sw || hidden(info[4],x,line,sw));
     let threshold=(spctl>>8u)&7u;
     var blend=false;
     switch ((spctl>>12u)&3u) {
@@ -147,7 +166,7 @@ fn channels(c:u32)->vec3u {
             front=obj;
             if (!front.blend) {break;}
         }
-        if (hidden(info[n+1u],x,line)) {continue;}
+        if (hidden(info[n+1u],x,line,sw)) {continue;}
         let color=screen(n,x,y);
         if (color==0u) {continue;}
         let bit=1u<<info[n];
@@ -155,6 +174,10 @@ fn channels(c:u32)->vec3u {
         if (front.color!=0u) {second=d;break;}
         front=d;
         if (!front.blend) {break;}
+        if ((info[224]&bit)!=0u) {
+            second=Dot(info[info[226]+y],0u,info[225],false);
+            break;
+        }
     }
     if (priority!=0u) {
         if (front.color==0u) {front=obj;}
@@ -162,7 +185,7 @@ fn channels(c:u32)->vec3u {
     }
     if (front.color==0u) {front=back;}
     var c=channels(front.color);
-    if (front.blend && !hidden(info[5],x,line)) {
+    if (front.blend && !hidden(info[5],x,line,sw)) {
         let b=channels(second.color);
         let t=1u+select(front.ratio,second.ratio,(ctrl&512u)!=0u);
         c=select((c*(32u-t)+b*t)>>vec3u(5),min(c+b,vec3u(255)),(ctrl&256u)!=0u);
@@ -290,6 +313,9 @@ export async function checkGpu(gpu, draw, reference) {
     reg(0, mixed ? 0x8001 : 0x81c3);
     reg(0x28, mixed ? 0x1132 : 0x1011);
     reg(0xec, mixed ? 1 : 0);
+    reg(0x9a, mixed ? 0x110f : 0);
+    reg(0xe8, mixed ? 2 : 0);
+    reg(0x22, mixed ? 0x3402 : 0);
     reg(0x108, 15);
     reg(0x110, mixed ? 3 : 0);
     reg(0x114, 0x1ee);
