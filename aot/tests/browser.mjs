@@ -112,6 +112,7 @@ try {
   await page.goto(base + "/index.html");
   for (const twice of [false, true]) {
     if (!twice) await page.setInputFiles("#disc", "build/aot/colors.iso");
+    if (twice && !(await page.isVisible("#restart"))) await page.click("#more");
     await page.click(twice ? "#restart" : "#launch");
     await page.waitForFunction(() =>
       document.querySelector("#stats").textContent.includes("Field"),

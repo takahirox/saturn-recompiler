@@ -59,7 +59,10 @@ function play(pcm) {
   cursor += buffer.duration;
 }
 $("launch").onclick = () => launch();
-$("restart").onclick = () => launch();
+$("restart").onclick = () => {
+  $("settings").close();
+  launch();
+};
 async function launch(replay) {
   const file = chosen.disc,
     bios = chosen.rom[0];
@@ -99,6 +102,7 @@ async function launch(replay) {
   $("empty").hidden = true;
   $("cache").textContent = $("stats").textContent = $("fps").textContent = "";
   $("status").textContent = "Starting…";
+  boot("Starting…");
   paused = false;
   pad = 0;
   $("launch").hidden = true;
@@ -129,13 +133,14 @@ async function launch(replay) {
     console.warn("AudioWorklet unavailable, using scheduled audio.", e.message);
   }
   worker = new Worker("./worker.mjs", { type: "module" });
+  screenLock();
   worker.onerror = (e) => {
     failure(e.message);
   };
   worker.onmessage = ({ data: d }) => {
     if (run !== revision) return;
     if (d.error) failure(d.error);
-    if (d.progress) $("status").textContent = d.progress;
+    if (d.progress) boot(($("status").textContent = d.progress));
     if (d.checkpoint) saveReplay(d.checkpoint);
     if (d.save) $("saving").textContent = d.save;
     if (d.info) {
@@ -147,6 +152,8 @@ async function launch(replay) {
         bios?.name,
       ]);
       ready = true;
+      boot();
+      $("step").disabled = !paused;
       $("states").disabled = false;
       $("cache").textContent = [
         i.hit
@@ -197,8 +204,13 @@ async function launch(replay) {
             " ms) / overruns " +
             playback.overruns
           : "Scheduled audio",
-        ["Wasm · Canvas 2D", "Wasm · WebGPU display", "WebGPU composition"][s.backend] +
-          " · GPU fields " + s.gpuFrames + " / " + s.drawn,
+        ["Wasm · Canvas 2D", "Wasm · WebGPU display", "WebGPU composition"][
+          s.backend
+        ] +
+          " · GPU fields " +
+          s.gpuFrames +
+          " / " +
+          s.drawn,
         "Master  " + hex(s.master),
         "Slave   " + hex(s.slave),
         "68000   " +
@@ -238,7 +250,8 @@ async function launch(replay) {
       file,
       bios,
       canvas,
-      software: new URLSearchParams(location.search).get("video") === "software",
+      software:
+        new URLSearchParams(location.search).get("video") === "software",
       audioMemory: queue?.memory,
       mode: 1,
       persist: $("persist").checked && !replay,
@@ -256,6 +269,9 @@ function failure(message) {
   $("launch").disabled = !chosen.disc.length;
   $("pause").hidden = true;
   if (message) $("status").textContent = message;
+  boot(message || "Execution stopped");
+  paused = true;
+  screenLock();
 }
 const resetKeys = setupControls(
   (bits, reset) => {
@@ -281,6 +297,8 @@ async function stop() {
   old?.terminate();
   if (worker !== old) return;
   worker = null;
+  boot();
+  screenLock();
   ready = false;
   output?.disconnect();
   output = null;
@@ -305,6 +323,7 @@ async function stop() {
 }
 function updateVolume() {
   const level = +$("volume").value;
+  $("settings-volume").value = level;
   $("level").textContent = level + "%";
   $("mute").setAttribute("aria-pressed", String(muted));
   if (gain)
@@ -324,6 +343,7 @@ $("mute").onclick = () => {
 function pause(value) {
   if (!worker || paused === value) return;
   paused = value;
+  screenLock();
   resetKeys();
   queue?.enable(!paused && !muted);
   $("pause").textContent = paused ? "Resume" : "Pause";
@@ -346,8 +366,10 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 function openPanel(id) {
-  pause(true);
+  if (id === "settings") resetKeys();
+  else pause(true);
   $(id).showModal();
+  $(id).scrollTop = 0;
 }
 $("help").onclick = () => openPanel("manual");
 $("more").onclick = () => openPanel("settings");
@@ -366,23 +388,129 @@ for (const [b, target] of [
     $(b).setAttribute("aria-expanded", String(open));
   };
 }
+const compact = matchMedia("(max-width: 1099px), (any-pointer: coarse)");
+const coarse = matchMedia("(any-pointer: coarse)");
+function layout() {
+  const touch = $("touch").value;
+  const show = touch === "on" || (touch === "auto" && coarse.matches);
+  $("player").classList.toggle("pads", show);
+  $("player").classList.toggle("compact", compact.matches);
+  $("keys").hidden = !show;
+  if (compact.matches) $("compact-actions").append($("secondary"));
+  else $("fps").before($("secondary"));
+  resetKeys();
+}
+compact.addEventListener("change", layout);
+coarse.addEventListener("change", layout);
+function exitPlayer() {
+  $("player").classList.remove("expanded");
+  if (document.fullscreenElement) return document.exitFullscreen();
+}
+function fullscreenLabel() {
+  const full =
+    !!document.fullscreenElement || $("player").classList.contains("expanded");
+  $("fullscreen").setAttribute(
+    "aria-label",
+    full ? "Exit fullscreen" : "Fullscreen",
+  );
+  $("fullscreen").title = full ? "Exit fullscreen" : "Fullscreen";
+  $("player").classList.toggle("full", full);
+  resetKeys();
+}
+document.addEventListener("fullscreenchange", fullscreenLabel);
+for (const link of document.querySelectorAll("[data-open]")) {
+  link.onclick = async () => {
+    const target = link.dataset.open;
+    $("settings").close();
+    if (target === "manual") return openPanel(target);
+    pause(true);
+    await exitPlayer();
+    fullscreenLabel();
+    if ($(target).hidden)
+      $(target === "storage" ? "advanced" : "debug").click();
+    $(target).focus({ preventScroll: true });
+    $(target).scrollIntoView({ block: "start" });
+  };
+}
+let lock,
+  acquiring = false;
+const wantLock = () =>
+  $("awake").checked && !!worker && !paused && !document.hidden;
+async function screenLock() {
+  if (!navigator.wakeLock) {
+    $("wake-status").textContent = "This browser controls screen sleep.";
+    return;
+  }
+  $("wake-status").textContent = "";
+  if (!wantLock()) {
+    const current = lock;
+    lock = null;
+    await current?.release().catch(() => {});
+    return;
+  }
+  if (acquiring || lock) return;
+  acquiring = true;
+  try {
+    const current = await navigator.wakeLock.request("screen");
+    if (!wantLock()) await current.release();
+    else {
+      lock = current;
+      current.onrelease = () => {
+        if (lock === current) lock = null;
+      };
+    }
+  } catch {
+    $("wake-status").textContent = "Unable to keep the screen awake.";
+  } finally {
+    acquiring = false;
+  }
+}
+document.addEventListener("visibilitychange", screenLock);
+function boot(message = "") {
+  $("boot-message").textContent = message;
+  $("boot-message").hidden = !message;
+}
+
 $("fullscreen").onclick = async () => {
   const player = $("player");
-  if (document.fullscreenElement) return document.exitFullscreen();
-  if (player.classList.contains("expanded"))
-    return player.classList.remove("expanded");
+  if (document.fullscreenElement || player.classList.contains("expanded")) {
+    await exitPlayer();
+    return fullscreenLabel();
+  }
   try {
     await player.requestFullscreen();
   } catch {
     player.classList.add("expanded");
+    fullscreenLabel();
   }
 };
 addEventListener("keydown", (e) => {
-  if (e.key === "Escape") $("player").classList.remove("expanded");
+  if (e.key === "Escape" && !document.querySelector("dialog[open]")) {
+    $("player").classList.remove("expanded");
+    fullscreenLabel();
+  }
 });
+$("settings-volume").oninput = () => {
+  $("volume").value = $("settings-volume").value;
+  $("volume").dispatchEvent(new Event("input"));
+  $("volume").dispatchEvent(new Event("change"));
+};
+$("settings").onclose = () => {
+  if (!document.querySelector("dialog[open]") && worker && !paused)
+    document.querySelector("canvas").focus({ preventScroll: true });
+};
 for (const [id, apply] of [
   ["display-filter", (v) => ($("screen").dataset.filter = v)],
-  ["touch", (v) => ($("player").dataset.touch = v)],
+  ["touch", layout],
+  [
+    "direction",
+    (v) => {
+      resetKeys();
+      $("dpad").dataset.mode = v;
+    },
+  ],
+  ["awake", screenLock],
+  ["slide", () => {}],
   ["progressive", () => controls()],
   ["autoPause", () => {}],
   ["persist", () => {}],
@@ -431,6 +559,7 @@ function showMedia(kind, files, key) {
   btn.hidden = !!chosen.disc.length;
   document.querySelector("#empty [data-picker=rom]").hidden =
     !!chosen.rom.length;
+  $("media-ready").hidden = !chosen.disc.length || !chosen.rom.length;
   if (!chosen.disc.length) $("status").textContent = "";
   if (chosen.disc.length && !worker)
     $("status").textContent = "Press Play to compile locally.";
@@ -657,6 +786,7 @@ async function slots() {
 }
 $("states").onclick = () => {
   $("slot-info").textContent = "";
+  $("settings").close();
   openPanel("slots");
   slots();
 };

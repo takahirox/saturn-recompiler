@@ -11,7 +11,9 @@ An experimental Sega Saturn static recompiler written in Rust. It translates cod
 3. Choose **Select BIOS** and open your own uncompressed 512 KiB Japanese Saturn BIOS. The included development tests can run without a BIOS.
 4. Press **Play**. The first launch analyzes the disc and compiles the code. Later launches can reuse the browser’s cached WebAssembly.
 
-Use a gamepad, touch controls or the keyboard. Open **More** to configure the touch controls or enable a second controller.
+Use a gamepad, touch controls or the keyboard. In landscape on a phone, the controls sit on either side of the picture. Rotate to portrait to move them below it.
+
+Open **More** to switch between a fixed joystick, a floating joystick and a D-pad. Slide between action buttons or hold several at once. You can also hide the pads, connect a second controller or keep the screen awake. On smaller screens, **More** also contains Reset, Save state and the display filter.
 
 | Saturn control | Keyboard |
 | --- | --- |

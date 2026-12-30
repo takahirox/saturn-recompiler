@@ -39,8 +39,17 @@ export function setupControls(send, enabled) {
       send(next, false);
     }
   }
+  const pad = $("dpad");
+  let stick = null;
+  function releaseStick() {
+    if (stick) press(stick.id, 0);
+    stick = null;
+    pad.style.removeProperty("--x");
+    pad.style.removeProperty("--y");
+  }
   function reset() {
     held.clear();
+    releaseStick();
     press("reset", 0);
     send(0, true);
   }
@@ -61,32 +70,57 @@ export function setupControls(send, enabled) {
   });
   addEventListener("keyup", (e) => press(e.code, 0));
   function direction(e) {
-    const box = $("dpad").getBoundingClientRect();
-    const x = (e.clientX - box.left) / box.width - 0.5,
-      y = (e.clientY - box.top) / box.height - 0.5;
-    if (Math.max(Math.abs(x), Math.abs(y)) > 0.76) return 0;
-    return (
-      (x < -0.14 ? 0x4000 : x > 0.14 ? 0x8000 : 0) |
-      (y < -0.14 ? 0x1000 : y > 0.14 ? 0x2000 : 0)
-    );
+    if (e.pointerId !== stick?.id) return;
+    const dx = e.clientX - stick.x,
+      dy = e.clientY - stick.y;
+    const distance = Math.hypot(dx, dy);
+    const radius = stick.width * 0.29;
+    const scale = radius / Math.max(distance, radius);
+    pad.style.setProperty("--x", dx * scale + "px");
+    pad.style.setProperty("--y", dy * scale + "px");
+    const threshold = Math.max(stick.width * 0.09, distance * 0.38268343);
+    const horizontal =
+      Math.abs(dx) >= threshold ? (dx < 0 ? 0x4000 : 0x8000) : 0;
+    const vertical = Math.abs(dy) >= threshold ? (dy < 0 ? 0x1000 : 0x2000) : 0;
+    press(e.pointerId, horizontal | vertical);
   }
+  pad.onpointerdown = (e) => {
+    if (!enabled() || stick) return;
+    e.preventDefault();
+    const box = pad.getBoundingClientRect();
+    const floating = $("direction").value === "floating";
+    stick = {
+      id: e.pointerId,
+      width: box.width,
+      x: floating ? e.clientX : box.left + box.width / 2,
+      y: floating ? e.clientY : box.top + box.height / 2,
+    };
+    pad.setPointerCapture(e.pointerId);
+    direction(e);
+  };
+  pad.onpointermove = direction;
+  pad.onlostpointercapture =
+    pad.onpointercancel =
+    pad.onpointerup =
+      (e) => {
+        if (stick?.id === e.pointerId) releaseStick();
+      };
+  pad.oncontextmenu = (e) => e.preventDefault();
   for (const b of buttons) {
-    const d = b.parentElement.id === "dpad";
-    b.onpointerdown = (e) => {
-      if (!enabled()) return;
-      e.preventDefault();
-      b.setPointerCapture(e.pointerId);
-      press(e.pointerId, d ? direction(e) : parseInt(b.dataset.bit, 16));
-    };
-    b.onpointermove = (e) => {
-      if (d && b.hasPointerCapture(e.pointerId))
-        press(e.pointerId, direction(e));
-    };
-    b.onlostpointercapture =
-      b.onpointercancel =
-      b.onpointerup =
-        (e) => press(e.pointerId, 0);
-    b.oncontextmenu = (e) => e.preventDefault();
+    b.tabIndex = -1;
+    if (!pad.contains(b) && !b.closest(".face")) {
+      b.onpointerdown = (e) => {
+        if (!enabled()) return;
+        e.preventDefault();
+        b.setPointerCapture(e.pointerId);
+        press(e.pointerId, parseInt(b.dataset.bit, 16));
+      };
+      b.onlostpointercapture =
+        b.onpointercancel =
+        b.onpointerup =
+          (e) => press(e.pointerId, 0);
+      b.oncontextmenu = (e) => e.preventDefault();
+    }
     b.onclick = (e) => {
       if (!e.detail && enabled()) {
         press(b, parseInt(b.dataset.bit, 16));
@@ -94,6 +128,29 @@ export function setupControls(send, enabled) {
       }
     };
   }
+  const face = document.querySelector("#keys .face");
+  const hitButton = (e) => {
+    const hit = document.elementFromPoint(e.clientX, e.clientY);
+    press(
+      e.pointerId,
+      hit?.matches(".face [data-bit]") ? parseInt(hit.dataset.bit, 16) : 0,
+    );
+  };
+  face.onpointerdown = (e) => {
+    if (!enabled()) return;
+    e.preventDefault();
+    face.setPointerCapture(e.pointerId);
+    hitButton(e);
+  };
+  face.onpointermove = (e) => {
+    if (enabled() && face.hasPointerCapture(e.pointerId) && $("slide").checked)
+      hitButton(e);
+  };
+  face.onlostpointercapture =
+    face.onpointercancel =
+    face.onpointerup =
+      (e) => press(e.pointerId, 0);
+  face.oncontextmenu = (e) => e.preventDefault();
   const map = [
     1024, 256, 512, 64, 32, 16, 128, 8, 0, 2048, 0, 0, 4096, 8192, 16384, 32768,
   ];

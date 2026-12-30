@@ -43,24 +43,25 @@
                   height="224"
                 ></canvas>
                 <div id="empty">
+                  <p id="media-ready" hidden>Ready to play</p>
                   <button class="primary" data-picker="disc">
                     Insert Disc
                   </button>
                   <button data-picker="rom">Select BIOS</button>
                 </div>
+                <div id="boot-message" hidden></div>
               </div>
             </div>
             <div id="keys" role="group" aria-label="Controller">
               <div class="left">
                 <button data-bit="8">L</button>
-                <div id="dpad">
+                <div id="dpad" role="group" aria-label="Direction control">
                   <button data-bit="1000" aria-label="Up">▲</button>
                   <button data-bit="4000" aria-label="Left">◀</button>
                   <button data-bit="8000" aria-label="Right">▶</button>
                   <button data-bit="2000" aria-label="Down">▼</button>
                 </div>
               </div>
-              <button data-bit="800">Start</button>
               <div class="right">
                 <button data-bit="80">R</button>
                 <div class="face">
@@ -71,15 +72,51 @@
                   ><button data-bit="100">B</button
                   ><button data-bit="200">C</button>
                 </div>
+                <button data-bit="800" id="start-pad">Start</button>
               </div>
             </div>
           </div>
           <div class="toolbar">
-            <button id="launch" class="primary" disabled>Play</button>
-            <button id="pause" class="primary" hidden disabled>Pause</button>
-            <button id="more">More</button>
-            <div class="sound">
-              <button id="mute" aria-label="Mute" aria-pressed="false">
+            <div class="play-group">
+              <button id="launch" class="primary" disabled>Play</button>
+              <button id="pause" class="primary" hidden disabled>Pause</button>
+              <button id="more" aria-haspopup="dialog" aria-controls="settings">
+                More
+              </button>
+            </div>
+            <div class="sound-group">
+              <div class="sound">
+                <button id="mute" aria-label="Mute" aria-pressed="false">
+                  <svg
+                    viewBox="0 0 24 24"
+                    width="20"
+                    height="20"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M11 4 6 9H3v6h3l5 5Z" />
+                    <path class="waves" d="M15 9q3 3 0 6M18 6q6 6 0 12" />
+                    <path class="silent" d="m16 9 6 6m0-6-6 6" />
+                  </svg>
+                </button>
+                <input
+                  type="range"
+                  min="0"
+                  max="100"
+                  value="100"
+                  id="volume"
+                  aria-label="Volume"
+                /><output for="volume" id="level">100%</output>
+              </div>
+              <button
+                id="fullscreen"
+                aria-label="Fullscreen"
+                title="Fullscreen"
+              >
                 <svg
                   viewBox="0 0 24 24"
                   width="20"
@@ -87,52 +124,29 @@
                   fill="none"
                   stroke="currentColor"
                   stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  aria-hidden="true"
                 >
-                  <path d="M11 4 6 9H3v6h3l5 5Z" />
-                  <path class="waves" d="M15 9q3 3 0 6M18 6q6 6 0 12" />
-                  <path class="silent" d="m16 9 6 6m0-6-6 6" />
+                  <path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6" />
                 </svg>
               </button>
-              <input
-                type="range"
-                min="0"
-                max="100"
-                value="100"
-                id="volume"
-                aria-label="Volume"
-              /><output for="volume" id="level">100%</output>
             </div>
-            <button id="fullscreen" aria-label="Fullscreen" title="Fullscreen">
-              <svg
-                viewBox="0 0 24 24"
-                width="20"
-                height="20"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
+            <div id="secondary" class="actions">
+              <button id="restart" disabled>Reset</button>
+              <button id="states" disabled>Save state</button>
+              <label class="filter"
+                ><span>Display filter</span>
+                <select id="display-filter">
+                  <option value="clean">Clean</option>
+                  <option value="composite">CRT Composite</option>
+                  <option selected value="s-video">CRT S-Video</option>
+                  <option value="rgb">CRT RGB</option>
+                </select></label
               >
-                <path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6" />
-              </svg>
-            </button>
-            <button id="restart" disabled>Reset</button>
-            <button id="states" disabled>Save state</button>
-            <label class="filter"
-              ><span>Display filter</span>
-              <select id="display-filter">
-                <option value="clean">Clean</option>
-                <option value="composite">CRT Composite</option>
-                <option selected value="s-video">CRT S-Video</option>
-                <option value="rgb">CRT RGB</option>
-              </select></label
-            >
+            </div>
             <output id="fps"></output>
           </div>
           <p id="status" role="status"></p>
         </section>
-        <aside>
+        <aside id="media-panel" aria-label="Media" tabindex="-1">
           <section id="disc-drop">
             <h2>Disc</h2>
             <p id="disc-name">No disc selected.</p>
@@ -177,11 +191,11 @@
           >
           <small>Rust / Wasm · 0.6.0</small>
         </div>
-        <div id="diagnostics" hidden>
+        <div id="diagnostics" tabindex="-1" hidden>
           <button id="step" disabled>Advance field</button>
           <pre id="stats"></pre>
         </div>
-        <div id="storage" hidden>
+        <div id="storage" tabindex="-1" hidden>
           <h2>Internal backup RAM</h2>
           <label
             ><input id="persist" type="checkbox" checked /><span
@@ -213,6 +227,13 @@
         <p>
           Use touch, a standard gamepad or arrow keys. Enter starts. Z X C map
           to A B C, A S D to X Y Z and Q W to L R.
+        </p>
+        <p>
+          On small screens, open More for Reset, Save state and the display
+          filter. Choose a D-pad or joystick under Controller. A floating
+          joystick starts where you first touch the circle. Drag between face
+          buttons to switch buttons. Slide into a gap to release. Turn off slide
+          input to hold the first button until you lift your finger.
         </p>
         <h3>Local data</h3>
         <p>
@@ -251,6 +272,8 @@
           <h2>Player settings</h2>
           <button>Close</button>
         </form>
+        <div id="compact-actions"></div>
+        <h3>Controller</h3>
         <label
           ><span>Touch controls</span
           ><select id="touch">
@@ -258,6 +281,18 @@
             <option value="on">Always</option>
             <option value="off">Off</option>
           </select></label
+        >
+        <label
+          >Direction control
+          <select id="direction">
+            <option value="fixed">Fixed joystick</option>
+            <option value="floating">Floating joystick</option>
+            <option value="dpad">D-pad</option>
+          </select>
+        </label>
+        <label
+          ><input id="slide" type="checkbox" checked />Slide between action
+          buttons</label
         >
         <label
           ><input id="second" type="checkbox" /><span
@@ -268,12 +303,34 @@
           Player 2 uses I K J L for directions, U O P for A B C and right Shift
           for Start.
         </p>
+        <h3>Playback</h3>
+        <label id="small-volume"
+          >Volume
+          <input
+            type="range"
+            id="settings-volume"
+            min="0"
+            max="100"
+            value="100"
+        /></label>
+        <label
+          ><input id="awake" type="checkbox" checked />Keep the screen awake
+          while playing</label
+        >
+        <p id="wake-status" role="status"></p>
         <label
           ><input id="autoPause" type="checkbox" checked /><span
             >Pause in background</span
           ></label
         >
         <button id="enable-audio">Enable audio</button>
+        <h3>Tools</h3>
+        <div class="actions">
+          <button data-open="media-panel">Media</button>
+          <button data-open="storage">Save management</button>
+          <button data-open="diagnostics">Debug</button>
+          <button data-open="manual">Help</button>
+        </div>
       </dialog>
       <dialog id="slots">
         <form method="dialog">

@@ -158,6 +158,103 @@ try {
   );
   if (process.env.SHOTS)
     await mobile.screenshot({ path: "build/pages/phone.png", fullPage: true });
+  mobile.on("pageerror", (e) => errors.push(e.message));
+  for (const [width, height] of [
+    [320, 568],
+    [568, 320],
+    [851, 393],
+  ]) {
+    await mobile.setViewportSize({ width, height });
+    await mobile.waitForFunction((w) => innerWidth === w, width);
+    for (const selector of [
+      "#more",
+      "#fullscreen",
+      "#start-pad",
+      "#dpad",
+      "#stage",
+      ".face",
+    ]) {
+      const box = await mobile.locator(selector).boundingBox();
+      assert(
+        box &&
+          box.x >= 0 &&
+          box.y >= 0 &&
+          box.x + box.width <= width + 1 &&
+          box.y + box.height <= height + 1,
+        selector +
+          " outside " +
+          width +
+          "x" +
+          height +
+          " " +
+          JSON.stringify(box),
+      );
+    }
+  }
+  await mobile.setInputFiles("#disc", "build/aot/colors.iso");
+  await mobile.tap("#launch");
+  await mobile.waitForFunction(() =>
+    document.querySelector("#stats").textContent.includes("Field"),
+  );
+  const cdp = await mobile.context().newCDPSession(mobile);
+  const point = async (sel, id, dx = 0, dy = 0) => {
+    const b = await mobile.locator(sel).boundingBox();
+    return { id, x: b.x + b.width / 2 + dx, y: b.y + b.height / 2 + dy };
+  };
+  const touch = (type, ...touchPoints) =>
+    cdp.send("Input.dispatchTouchEvent", { type, touchPoints });
+  const pressed = async (...bits) => {
+    await mobile.waitForFunction(
+      (expected) =>
+        Array.from(
+          document.querySelectorAll("#keys .pressed"),
+          (b) => b.dataset.bit,
+        )
+          .sort()
+          .join() === expected,
+      bits.sort().join(),
+      { timeout: 2500 },
+    );
+  };
+  const a = await point('[data-bit="400"]', 2);
+  const b = await point('[data-bit="100"]', 2);
+  const diag = await point("#dpad", 1, 32, -32);
+  await touch("touchStart", diag, a);
+  await pressed("8000", "1000", "400");
+  await touch("touchMove", diag, b);
+  await pressed("8000", "1000", "100");
+  await touch("touchCancel");
+  await pressed();
+  await mobile.tap("#more");
+  assert(await mobile.isVisible("#settings #states"));
+  await mobile.selectOption("#direction", "floating");
+  await mobile.uncheck("#slide");
+  await mobile.tap("#settings form button");
+  assert.equal(await mobile.innerText("#pause"), "Pause");
+  await touch("touchStart", diag, a);
+  await pressed("400");
+  await touch("touchMove", await point("#dpad", 1, 0, -32), b);
+  await pressed("4000", "400");
+  await touch("touchEnd");
+  await pressed();
+  await mobile.tap("#more");
+  await mobile.selectOption("#direction", "dpad");
+  await mobile.tap("#settings form button");
+  await touch("touchStart", await point('[data-bit="2000"]', 1));
+  await pressed("2000");
+  await touch("touchEnd");
+  await pressed();
+  await mobile.tap("#fullscreen");
+  await mobile.waitForSelector("#player.full");
+  await mobile.tap("#more");
+  await mobile.selectOption("#touch", "off");
+  await mobile.tap("#settings form button");
+  assert(!(await mobile.isVisible("#keys .face")));
+  await mobile.tap("#fullscreen");
+  await mobile.waitForSelector("#player.full", { state: "detached" });
+  console.log(
+    "PASS portrait / landscape / multitouch / slide / floating stick / fullscreen",
+  );
   assert.deepEqual(errors, []);
   if (!live)
     assert(
