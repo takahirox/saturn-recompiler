@@ -141,9 +141,18 @@ onmessage = async ({ data }) => {
     await new Promise((ok, fail) => {
       worker.onerror = (e) => fail(Error(e.message));
       worker.onmessage = ok;
-      worker.postMessage({ runtime: engine.runtime, memory, canvas }, [canvas]);
+      worker.postMessage(
+        { runtime: engine.runtime, memory, canvas, software: data.software },
+        [canvas],
+      );
     });
     let failed = false;
+    worker.onmessage = ({ data }) => {
+      if (data.lost && !failed) {
+        failed = true;
+        postMessage({ error: "GPU unavailable. Reload with ?video=software." });
+      }
+    };
     worker.onerror = (e) => {
       failed = true;
       postMessage({ error: "Rendering stopped. " + e.message });
@@ -217,6 +226,8 @@ onmessage = async ({ data }) => {
             state: {
               ...engine.status(),
               drawn,
+              backend: Atomics.load(flags, 2),
+              gpuFrames: Atomics.load(flags, 3),
               slotStarts,
               directPeak,
               progressive,

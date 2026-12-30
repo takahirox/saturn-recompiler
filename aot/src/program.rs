@@ -14,6 +14,7 @@ pub struct Program {
     pub dsp: Vec<crate::dsp::Image>,
     pub effects: Vec<Vec<u8>>,
     pub external: Vec<bool>,
+    pub spins: Vec<Spin>,
     blocks: Vec<(Vec<u16>, usize)>,
     variants: HashMap<usize, (u32, usize, u16)>,
     copies: HashMap<usize, Vec<(usize, usize)>>,
@@ -22,6 +23,25 @@ pub struct Program {
     originals: Vec<u8>,
     reverse: Vec<Vec<u32>>,
     pub key: [u8; 32],
+}
+// Only the indicated suffix of an already verified block can be folded.
+// Keep its last iteration in generated code to produce PC and T normally.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Spin {
+    None,
+    Count(u8),
+    Poll(u8),
+    Idle,
+}
+impl Spin {
+    fn detect(words: &[u16]) -> Self {
+        match words {
+            [.., op, 0x8bfd] if op & 0xf0ff == 0x4010 => Self::Count((op >> 8 & 15) as u8),
+            [.., op, 0x4011, 0x89fc] if op >> 8 == 0xc4 => Self::Poll(*op as u8),
+            [.., 0xaffe, 9] => Self::Idle,
+            _ => Self::None,
+        }
+    }
 }
 pub const BIOS: usize = 0;
 pub const LOW: usize = 0x80000;
@@ -324,6 +344,7 @@ impl Program {
                 at += n;
             }
         }
+        p.spins = p.blocks.iter().map(|(w, _)| Spin::detect(w)).collect();
         p.key = hash.finalize().into();
         p
     }

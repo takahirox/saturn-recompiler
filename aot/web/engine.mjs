@@ -328,8 +328,22 @@ export async function renderer(runtime) {
   ).exports;
   const input = v.video_input(),
     output = v.pixels();
-  return function (snapshot) {
+  return function (snapshot, captured, gpu = false) {
     bytes(v, input, snapshot.length).set(snapshot);
+    // Once copied, the producer may queue one more field during rasterization.
+    captured?.();
+    const size = gpu && v.gpu_field();
+    if (size) {
+      const w = size >>> 16, h = size & 65535;
+      const buffer = v.memory.buffer;
+      const words = new Uint32Array(buffer, output, 16)[15];
+      return {
+        w, h,
+        packet: new Uint32Array(buffer, output, words),
+        sprites: new Uint16Array(buffer, v.gpu_sprites(), w * h),
+        vram: new Uint8Array(buffer, input + 0x100000, 0x80000),
+      };
+    }
     const wh = v.render(),
       w = wh >>> 16,
       h = wh & 65535;

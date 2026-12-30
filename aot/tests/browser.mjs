@@ -15,6 +15,7 @@ for (const name of [
   "engine.mjs",
   "worker.mjs",
   "render.mjs",
+  "gpu.mjs",
   "orbit_aot.wasm",
   "THIRD-PARTY.txt",
 ])
@@ -68,6 +69,7 @@ try {
     "/worker.mjs",
     "/engine.mjs",
     "/render.mjs",
+    "/gpu.mjs",
     "/app.css",
     "/orbit_aot.wasm",
     "/THIRD-PARTY.txt",
@@ -122,6 +124,7 @@ try {
       const data = [...ctx.getImageData(0, 0, 1, 4).data];
       return {
         data,
+        gpu: document.querySelector("#stats").textContent.includes("WebGPU composition"),
         cache: document.querySelector("#cache").textContent,
         state: document.querySelector("#stats").textContent.split("\n")[0],
       };
@@ -132,6 +135,7 @@ try {
         "Loaded saved internal memory.",
       ),
     );
+    if (process.env.REQUIRE_GPU) assert(check.gpu, "WebGPU composition inactive");
     assert.equal(check.cache.includes("Reused cached Wasm"), twice);
     assert.deepEqual(
       check.data,

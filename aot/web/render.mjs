@@ -1,24 +1,61 @@
 import { renderer } from "./engine.mjs";
-onmessage = async ({ data: { runtime, memory, canvas } }) => {
+import { createGpu, checkGpu } from "./gpu.mjs";
+
+async function display(canvas, runtime, software) {
+  if (!software && navigator.gpu) {
+    let gpu;
+    try {
+      gpu = await createGpu();
+      if (gpu) {
+        await checkGpu(gpu, await renderer(runtime), await renderer(runtime));
+        const ctx = canvas.getContext("webgpu");
+        if (ctx) {
+          const { device, format } = gpu;
+          ctx.configure({ device, format, alphaMode: "opaque" });
+          const lost = () => postMessage({ lost: true });
+          device.lost.then(lost);
+          device.onuncapturederror = lost;
+          return {
+            gpu: true,
+            show: (frame) => gpu.submit(frame, ctx.getCurrentTexture()),
+          };
+        }
+        gpu.device.destroy();
+      }
+    } catch (error) {
+      gpu?.device.destroy();
+      console.warn("WebGPU check failed", error.message);
+    }
+  }
+  const ctx = canvas.getContext("2d", { alpha: false });
+  if (!ctx) throw Error("Cannot initialize the display. Reload with ?video=software.");
+  return {
+    gpu: false,
+    show: ({ pixels, w, h }) => ctx.putImageData(new ImageData(pixels, w, h), 0, 0),
+  };
+}
+
+onmessage = async ({ data: { runtime, memory, canvas, software } }) => {
   const draw = await renderer(runtime);
   const flags = new Int32Array(memory, 0, 4),
     data = new Uint8Array(memory, 16);
-  const ctx = canvas.getContext("2d", { alpha: false });
+  const output = await display(canvas, runtime, software);
   postMessage("ready");
-  // A chain of zero-delay timers incurs a minimum delay on Chromium.
-  // Hand the worker its next task immediately. Atomics.wait sleeps until
-  // a new snapshot is ready, without blocking audio or the UI.
+  // A posted task gives OffscreenCanvas a presentation opportunity between
+  // fields. Release the shared slot as soon as Wasm owns its private copy.
   const tasks = new MessageChannel();
   tasks.port1.onmessage = pump;
+  const captured = () => Atomics.store(flags, 0, 0);
   function pump() {
     Atomics.wait(flags, 0, 0);
-    const { pixels, w, h } = draw(data);
-    Atomics.store(flags, 0, 0);
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
+    const frame = draw(data, captured, output.gpu);
+    if (canvas.width !== frame.w || canvas.height !== frame.h) {
+      canvas.width = frame.w;
+      canvas.height = frame.h;
     }
-    ctx.putImageData(new ImageData(pixels, w, h), 0, 0);
+    output.show(frame);
+    Atomics.store(flags, 2, frame.packet ? 2 : output.gpu ? 1 : 0);
+    if (frame.packet) Atomics.add(flags, 3, 1);
     Atomics.add(flags, 1, 1);
     tasks.port2.postMessage(0);
   }

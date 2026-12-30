@@ -25,6 +25,33 @@ pub struct Cpu {
     pub count: u64,
 }
 impl Cpu {
+    fn fold(&mut self, kind: Spin, len: u32, ram: &[u8]) {
+        // link() is called only with positive credit. Round up as usual
+        // and carry the final overrun to the next scheduling slice.
+        let mut extra = (self.budget as u32 - 1) / (len + 1);
+        match (kind, len) {
+            (Spin::Count(reg), 2) => {
+                let r = &mut self.r[reg as usize];
+                extra = extra.min(r.wrapping_sub(1));
+                *r = r.wrapping_sub(extra);
+            }
+            (Spin::Poll(d), 3) => {
+                let addr = self.r[GBR as usize].wrapping_add(d as u32);
+                // Work RAM cannot change until we yield to the scheduler.
+                // Never coalesce a bus transaction to a device or timer.
+                if addr >= 0x40000000
+                    || !code(addr).is_some_and(|o| (LOW..END).contains(&o) && ram[o] < 128)
+                {
+                    return;
+                }
+            }
+            (Spin::Idle, 2) => (),
+            _ => return,
+        }
+        self.count += u64::from(extra * len);
+        self.budget -= (extra * (len + 1)) as i32;
+    }
+
     pub fn pc(&self) -> u32 {
         self.r[PC as usize]
     }
@@ -1358,6 +1385,10 @@ impl Machine {
             self.error = 2;
             return -1;
         };
+        let spin = self.p.spins[(rec >> 10) as usize];
+        if spin != Spin::None && !self.tracing && self.watch == 0 {
+            cpu.fold(spin, rec & 31, &self.ram);
+        }
         cpu.r[ENTRY as usize] = (rec >> 5) & 31;
         cpu.count += (rec & 31) as u64;
         cpu.budget -= (rec & 31) as i32 + 1;
@@ -1381,4 +1412,45 @@ impl Machine {
         self.write(sp.wrapping_add(4), sr, 4);
         self.read(addr, 4)
     }
+}
+
+#[test]
+fn spin_slices_match_single_steps() {
+    for credit in 1..=106 {
+        for count in [0, 1, 2, 20, 42, u32::MAX] {
+            let mut cpu = Cpu {
+                budget: credit,
+                ..Cpu::default()
+            };
+            cpu.r[5] = count;
+            cpu.fold(Spin::Count(5), 2, &[]);
+            let mut n = count;
+            let mut left = credit;
+            while left > 3 && n != 1 {
+                n = n.wrapping_sub(1);
+                left -= 3;
+            }
+            assert_eq!(
+                (cpu.budget, cpu.r[5], cpu.count),
+                (left, n, ((credit - left) / 3 * 2) as u64)
+            );
+        }
+    }
+    let mut cpu = Cpu {
+        budget: 106,
+        ..Cpu::default()
+    };
+    let mut ram = vec![0; END];
+    for addr in [0x05f80000, 0xfffffe10, 0x46000000] {
+        cpu.r[GBR as usize] = addr;
+        cpu.fold(Spin::Poll(0), 3, &ram);
+        assert_eq!(cpu.budget, 106);
+    }
+    cpu.r[GBR as usize] = 0x26000000;
+    ram[HIGH + 4] = 0x80;
+    cpu.fold(Spin::Poll(4), 3, &ram);
+    cpu.fold(Spin::Poll(3), 4, &ram);
+    assert_eq!(cpu.budget, 106);
+    cpu.fold(Spin::Poll(3), 3, &ram);
+    assert_eq!((cpu.budget, cpu.count), (2, 78));
 }

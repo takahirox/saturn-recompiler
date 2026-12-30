@@ -32,6 +32,8 @@ For browser tests, install Google Chrome and run the following after the test sc
 npm install --no-save --no-package-lock --ignore-scripts playwright@1.58.2
 node aot/tests/browser.mjs
 node aot/tests/pages.mjs
+# On a machine with a WebGPU adapter
+REQUIRE_GPU=1 node aot/tests/browser.mjs
 ```
 
 The first test checks backup RAM, cache reuse and execution errors in an isolated browser context. The second serves the player under a project path without custom headers. It checks service worker isolation, replay, controls, offline startup and the mobile layout. Both use generated test inputs. To verify a deployment, run `PAGES=live node aot/tests/pages.mjs`.
@@ -41,7 +43,7 @@ The first test checks backup RAM, cache reuse and execution errors in an isolate
 - **Disc access.** The browser passes selected files to a dedicated worker. It reads ranges on demand. The Rust library accepts a seekable media source through `StaticImage::analyze`. The caller can obtain a cache key and explicitly request the generated module.
 - **Compilation.** Rust emits WebAssembly functions for SH-2, Motorola 68000, SCU DSP and SCSP DSP code. A bounded boot inspection runs already compiled code without controller input to discover additional code loaded into RAM. Each pass discards its temporary machine state and builds an updated module before playback.
 - **Execution.** The runtime checks code against registered blocks and dispatches through the WebAssembly function table. An unknown SH-2 block stops execution. A sound CPU fault can leave the picture running without sound. The player implements device behavior and timing in software.
-- **Video and audio.** The execution worker publishes video data through a shared buffer. A rendering worker draws to OffscreenCanvas. An AudioWorklet consumes stereo samples from a separate queue. The display filters affect presentation only.
+- **Video and audio.** The execution worker publishes video data through a shared buffer. A rendering worker draws to OffscreenCanvas. On hardware with WebGPU it checks two generated scenes against the Wasm renderer, then composites supported fields in a fragment shader. The CPU owns sprite rasterization, interlace history and rotation coordinates. Mosaic, line color, vertical cell scroll, line scroll and sprite windows currently use Wasm composition. The player can also run entirely in software with Canvas 2D. Add `?video=software` to the URL to compare paths. Debug reports how many fields used GPU composition. These are submissions, not physical display refreshes. An AudioWorklet consumes stereo samples from a separate queue. The display filters affect presentation only.
 - **Storage.** IndexedDB holds generated modules, internal backup RAM, replay slots and optional media copies in separate stores. Clearing the compilation cache preserves saves. Storage belongs to the browser origin, so the hosted site and a development server have separate data.
 - **Replay.** A slot contains the initial backup RAM, controller transitions and the target field. The player runs forward without presenting intermediate frames and checks the CPU program counters and disc position. Restored sessions disable backup RAM autosave. Keep backups of important saves.
 

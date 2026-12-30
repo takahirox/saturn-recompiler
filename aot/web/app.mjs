@@ -197,6 +197,8 @@ async function launch(replay) {
             " ms) / overruns " +
             playback.overruns
           : "Scheduled audio",
+        ["Wasm · Canvas 2D", "Wasm · WebGPU display", "WebGPU composition"][s.backend] +
+          " · GPU fields " + s.gpuFrames + " / " + s.drawn,
         "Master  " + hex(s.master),
         "Slave   " + hex(s.slave),
         "68000   " +
@@ -236,6 +238,7 @@ async function launch(replay) {
       file,
       bios,
       canvas,
+      software: new URLSearchParams(location.search).get("video") === "software",
       audioMemory: queue?.memory,
       mode: 1,
       persist: $("persist").checked && !replay,
