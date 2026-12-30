@@ -48,29 +48,41 @@ export function blankRam() {
   return unpackRam(data);
 }
 
-// Portable replay v1. Only the initial backup memory, input transitions and
+export function blankPower() {
+  const data = new Uint8Array(524288);
+  data.set(new TextEncoder().encode("BackUpRam Format".repeat(32)));
+  return data;
+}
+// Portable replay v1, or v2 when a cartridge is connected. Only the initial backup memory, input transitions and
 // verification metadata cross the file boundary. Preview pixels stay local.
 const headerSize = 112;
-const eventOffset = headerSize + 65536;
+const ramEnd = headerSize + 65536;
 const digestSize = 32;
 const maxBytes = 16 * 1024 * 1024;
 const fields = ["frame", "pc", "slave", "cd"];
 const magic = "SRPLAY01";
+const withCart = "SRPLAY02";
 const digest = async (bytes) =>
   new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
 
 export async function exportReplay(record) {
   const { program, second, ram, events, date } = record;
+  const cartridge = record.cartridge ?? 0;
+  if (cartridge === 1 && record.power?.length !== 524288)
+    throw Error("Missing Power Memory.");
+  const eventOffset = ramEnd + (cartridge === 1 ? 524288 : 0);
   if (events.byteLength + eventOffset + digestSize > maxBytes)
     throw Error("Replay exceeds the 16 MiB file limit.");
   const bytes = new Uint8Array(eventOffset + events.byteLength);
   const view = new DataView(bytes.buffer);
-  bytes.set(new TextEncoder().encode(magic + program));
+  bytes.set(new TextEncoder().encode((cartridge ? withCart : magic) + program));
   fields.forEach((key, i) => view.setUint32(72 + 4 * i, record[key], true));
   view.setUint32(88, Number(second), true);
   view.setFloat64(92, date, true);
   view.setUint32(100, events.length, true);
   bytes.set(ram, headerSize);
+  view.setUint32(104, cartridge, true);
+  if (cartridge === 1) bytes.set(record.power, ramEnd);
   events.forEach((value, i) =>
     view.setUint32(eventOffset + i * 4, value, true),
   );
@@ -79,14 +91,16 @@ export async function exportReplay(record) {
   });
 }
 
-export async function importReplay(file, program) {
+export async function importReplay(file, program, cartridge = 0) {
+  const eventOffset = ramEnd + (cartridge === 1 ? 524288 : 0);
   const size = file.size - digestSize;
-  if (size < eventOffset || file.size > maxBytes || (size - eventOffset) % 8)
+  if (size < ramEnd || file.size > maxBytes || (size - ramEnd) % 8)
     throw Error("Invalid replay size.");
   const buffer = await file.arrayBuffer();
   const view = new DataView(buffer);
   const header = new TextDecoder().decode(new Uint8Array(buffer, 0, 72));
-  if (!header.startsWith(magic)) throw Error("Unknown replay format.");
+  if (!header.startsWith(magic) && !header.startsWith(withCart))
+    throw Error("Unknown replay format.");
   if (header.slice(8) !== program)
     throw Error(
       "This replay needs a different program. Check the disc, BIOS and player version.",
@@ -94,6 +108,10 @@ export async function importReplay(file, program) {
   const check = await digest(new Uint8Array(buffer, 0, size));
   if (check.some((n, i) => n !== view.getUint8(size + i)))
     throw Error("Damaged replay.");
+  const cart = view.getUint32(104, true);
+  if (cart > 3 || !!cart !== header.startsWith(withCart) || cart !== cartridge)
+    throw Error("Select the matching cartridge and restart before importing.");
+  if (size < eventOffset) throw Error("Missing Power Memory.");
   const second = view.getUint32(88, true),
     date = view.getFloat64(92, true);
   const length = view.getUint32(100, true);
@@ -120,6 +138,10 @@ export async function importReplay(file, program) {
   return {
     ...record,
     events,
-    ram: new Uint8Array(buffer.slice(headerSize, eventOffset)),
+    ram: new Uint8Array(buffer.slice(headerSize, ramEnd)),
+    ...(cart ? { cartridge: cart } : {}),
+    ...(cart === 1
+      ? { power: new Uint8Array(buffer.slice(ramEnd, eventOffset)) }
+      : {}),
   };
 }

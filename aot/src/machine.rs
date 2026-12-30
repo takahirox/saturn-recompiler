@@ -59,6 +59,7 @@ impl Cpu {
 pub struct Machine {
     pub dsp: crate::dsp::Dsp,
     pub revision: u32,
+    pub slot: crate::cartridge::Slot,
     pub audio: crate::sound::Audio,
     pub driver: usize,
     pub sound: bool,
@@ -613,6 +614,7 @@ impl Machine {
         Ok(Self {
             dsp: Default::default(),
             revision: 0,
+            slot: Default::default(),
             driver: 0,
             done: [0; 3],
             audio: Default::default(),
@@ -679,6 +681,10 @@ impl Machine {
     }
     pub fn read(&mut self, a: u32, s: u32) -> u32 {
         let Some(o) = self.offset(a) else {
+            let physical = a & 0x7ff_ffff;
+            if a < 0x4000_0000 && (0x0200_0000..0x0500_0000).contains(&physical) {
+                return self.slot.read(physical, s);
+            }
             return 0xffffffff;
         };
         if o >= CACHE {
@@ -769,7 +775,13 @@ impl Machine {
             }
             _ => (),
         }
-        let Some(o) = self.offset(a) else { return };
+        let Some(o) = self.offset(a) else {
+            let physical = a & 0x7ff_ffff;
+            if a < 0x4000_0000 && (0x0200_0000..0x0500_0000).contains(&physical) {
+                self.slot.write(physical, s, v);
+            }
+            return;
+        };
         if o >= CACHE {
             if (a & 4095) + s > 4096 {
                 return;

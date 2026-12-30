@@ -618,11 +618,17 @@ body:has(.expanded) {
   }
   aside {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   aside > section + section {
     border-top: 0;
     border-left: 1px solid var(--border);
+  }
+  aside > section:nth-child(n + 3) {
+    border-top: 1px solid var(--border);
+  }
+  aside > section:nth-child(3) {
+    border-left: none;
   }
   .compact .toolbar {
     justify-content: center;
@@ -887,4 +893,18 @@ body:has(.expanded) {
   #player.compact.full:not(.pads) .play-area {
     flex-basis: calc(75cqw + 12px);
   }
+}
+
+#cartridge {
+  width: 100%;
+  max-width: 100%;
+  margin: 6px 0;
+  font-size: 13px;
+  padding-inline: 4px;
+}
+#memory-kind {
+  max-width: 100%;
+}
+aside > section {
+  min-width: 0;
 }

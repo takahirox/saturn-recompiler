@@ -8,6 +8,7 @@ import {
   packRam,
   unpackRam,
   blankRam,
+  blankPower,
   importReplay,
   exportReplay,
 } from "./storage.mjs";
@@ -82,7 +83,9 @@ async function launch(replay) {
       "This browser requires shared memory and OffscreenCanvas support.";
     return;
   }
+  const cartridge = replay?.cartridge ?? (replay ? 0 : +$("cartridge").value);
   const run = ++revision;
+  $("saving").textContent = "";
   const audio = new AudioContext();
   audio.resume().catch(() => {});
   await stop();
@@ -137,6 +140,8 @@ async function launch(replay) {
     console.warn("AudioWorklet unavailable, using scheduled audio.", e.message);
   }
   worker = new Worker("./worker.mjs", { type: "module" });
+  activeCart = cartridge;
+  cartStatus();
   screenLock();
   worker.onerror = (e) => {
     failure(e.message);
@@ -154,6 +159,7 @@ async function launch(replay) {
         i.program,
         file.map((f) => [f.name, f.size]),
         bios?.name,
+        ...(cartridge ? [cartridge] : []),
       ]);
       ready = true;
       boot();
@@ -277,6 +283,7 @@ async function launch(replay) {
       software: forceSoftware || $("renderer").value === "software",
       audioMemory: queue?.memory,
       mode: 1,
+      cartridge,
       persist: $("persist").checked && !replay,
       replay,
       second: $("second").checked,
@@ -321,6 +328,7 @@ async function stop() {
   old?.terminate();
   if (worker !== old) return;
   worker = null;
+  cartStatus();
   boot();
   screenLock();
   saveSlot = null;
@@ -547,7 +555,22 @@ for (const button of modes)
       localStorage.setItem("orbit-ui:direction", button.dataset.mode);
     } catch {}
   };
+let activeCart = 0;
+function cartStatus() {
+  const pick = $("cartridge");
+  if (pick.selectedIndex === -1) pick.value = "0";
+  $("cart-state").textContent =
+    worker && +pick.value !== activeCart
+      ? "Active: " + pick.options[activeCart].text + ". Select Reset to apply."
+      : [
+          "Optional. Changes apply on Play or Reset.",
+          "Extra save space. Manage saves under Advanced.",
+          "Temporary work memory.",
+          "Temporary work memory.",
+        ][+pick.value];
+}
 for (const [id, apply] of [
+  ["cartridge", cartStatus],
   ["display-filter", (v) => ($("screen").dataset.filter = v)],
   [
     "renderer",
@@ -839,30 +862,68 @@ for (const kind of ["disc", "rom"]) {
 for (const event of ["dragover", "drop"])
   addEventListener(event, (e) => e.preventDefault());
 
+async function currentBackup(power, db) {
+  // A pending autosave, disabled persistence or replay can make the live
+  // bytes newer than the stored copy. Export without changing either one.
+  if (!ready || !worker || (power && activeCart !== 1)) return db.load(power);
+  const { port1, port2 } = new MessageChannel();
+  try {
+    return await new Promise((ok, fail) => {
+      const timeout = setTimeout(
+        () => fail(Error("Could not read live backup memory.")),
+        3000,
+      );
+      port1.onmessage = ({ data }) => {
+        clearTimeout(timeout);
+        if (!data) fail(Error("No memory connected."));
+        else ok(data);
+      };
+      worker.postMessage({ dump: power ? "power" : "internal", port: port2 }, [
+        port2,
+      ]);
+    });
+  } finally {
+    port1.close();
+  }
+}
 async function manageRam(action) {
   const notice = $("backup-notice");
+  const power = $("memory-kind").value === "power";
+  const title = power ? "Power Memory" : "internal memory";
+  const blank = power ? blankPower : blankRam;
+  notice.textContent = "";
   try {
     const db = await backupStore();
     if (action === "export") {
-      const ram = (await db.load()) ?? blankRam();
-      download(new Blob([packRam(ram)]), "saturn-backup.bkr");
+      const ram = (await currentBackup(power, db)) ?? blank();
+      download(
+        new Blob([power ? ram : packRam(ram)]),
+        power ? "saturn-power.bkr" : "saturn-backup.bkr",
+      );
       return;
     }
     const file = $("ram").files[0];
-    if (action === "import" && file?.size !== 32768) throw Error("32 KiB .bkr");
+    if (action === "import" && file?.size !== (power ? 524288 : 32768))
+      throw Error(
+        power
+          ? "Expected a 512 KiB Power Memory file."
+          : "Expected a 32 KiB internal backup file.",
+      );
     if (
       !confirm(
-        "Stop playback and replace all internal saves? Export a copy first.",
+        "Stop playback and replace all saves in " +
+          title +
+          "? Export a copy first.",
       )
     )
       return;
-    const ram =
-      action === "erase"
-        ? blankRam()
-        : unpackRam(new Uint8Array(await file.arrayBuffer()));
+    const raw =
+      action === "erase" ? null : new Uint8Array(await file.arrayBuffer());
+    const ram = raw ? (power ? raw : unpackRam(raw)) : blank();
     ++revision;
     await stop();
-    await db.save(ram);
+    if (power) await db.save(null, ram);
+    else await db.save(ram);
     notice.textContent = "Memory updated. Press Play.";
   } catch (e) {
     notice.textContent = e.message;
@@ -870,7 +931,13 @@ async function manageRam(action) {
 }
 $("export").onclick = () => manageRam("export");
 $("erase").onclick = () => manageRam("erase");
-$("import").onclick = () => $("ram").click();
+$("memory-kind").onchange = () => {
+  $("backup-notice").textContent = "";
+};
+$("import").onclick = () => {
+  $("ram").value = "";
+  $("ram").click();
+};
 $("ram").onchange = () => manageRam("import");
 const capacity = 16;
 let listing = 0,
@@ -1062,7 +1129,7 @@ $("replay-file").onchange = () => {
   const { key, item } = activeSlot;
   const program = JSON.parse(session)[1];
   updateSlot(key, async () => {
-    const record = await importReplay(file, program);
+    const record = await importReplay(file, program, activeCart);
     if (item && !confirm("Replace this slot with the imported replay?"))
       return "Import canceled.";
     await put("states", key, record);

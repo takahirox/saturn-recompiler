@@ -38,3 +38,17 @@ for (const changes of [
 console.log(
   "PASS replay round trip, program match, file integrity and event ordering",
 );
+for (const cartridge of [1, 2, 3]) {
+  const record = { ...replay, cartridge };
+  if (cartridge === 1) {
+    record.power = new Uint8Array(524288);
+    record.power[524287] = 37;
+  }
+  const data = await exportReplay(record);
+  assert.deepEqual(await importReplay(data, replay.program, cartridge), record);
+  await assert.rejects(
+    importReplay(data, replay.program, 0),
+    /matching cartridge/,
+  );
+}
+console.log("PASS cartridge replays and mismatched cartridge rejection");

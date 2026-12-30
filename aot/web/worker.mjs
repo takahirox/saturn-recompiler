@@ -1,6 +1,7 @@
 import { start, backupStore, Pad, PcmQueue } from "./engine.mjs";
 const pad = new Pad();
 let step = false,
+  dump,
   checkpoint,
   finish;
 let restartMeter = false;
@@ -8,6 +9,11 @@ let paused = false,
   muted = false,
   progressive = true;
 onmessage = async ({ data }) => {
+  if (data.dump) {
+    const bytes = dump?.(data.dump === "power");
+    data.port.postMessage(bytes);
+    return;
+  }
   if (data.checkpoint) {
     if (checkpoint) checkpoint();
     return;
@@ -28,11 +34,17 @@ onmessage = async ({ data }) => {
     return;
   }
   try {
-    const { file, bios, canvas, mode, persist } = data;
+    const { file, bios, canvas, mode, persist, cartridge = 0 } = data;
     const queue = data.audioMemory ? new PcmQueue(data.audioMemory) : null;
-    const engine = await start(file, bios, mode, (progress) =>
-      postMessage({ progress }),
+    const engine = await start(
+      file,
+      bios,
+      mode,
+      (progress) => postMessage({ progress }),
+      cartridge,
     );
+    const powerMemory = cartridge === 1;
+    let powerRevision = 0;
     let store,
       revision = 0,
       pending = false;
@@ -41,13 +53,17 @@ onmessage = async ({ data }) => {
         const db = await backupStore();
         const saved = await db.load();
         if (saved) engine.backup().set(saved);
+        const savedCart = powerMemory && (await db.load(true));
+        if (savedCart) engine.power().set(savedCart);
         store = db;
         postMessage({
-          save: saved ? "Loaded saved internal memory." : "Autosave enabled.",
+          save:
+            (saved ? "Loaded saved internal memory." : "Autosave enabled.") +
+            (savedCart ? " Loaded Power Memory." : ""),
         });
       } catch {
         postMessage({
-          save: "Could not read internal memory. Autosave disabled.",
+          save: "Could not read backup memory. Autosave disabled.",
         });
       }
     }
@@ -62,6 +78,10 @@ onmessage = async ({ data }) => {
       // from serialized native pointers or executable data.
       if (
         replay.program !== engine.info.program ||
+        (replay.cartridge ?? 0) !== cartridge ||
+        (powerMemory &&
+          (!(replay.power instanceof Uint8Array) ||
+            replay.power.length !== 524288)) ||
         !(replay.ram instanceof Uint8Array) ||
         replay.ram.length !== 65536 ||
         !Number.isSafeInteger(replay.frame) ||
@@ -73,9 +93,11 @@ onmessage = async ({ data }) => {
         throw Error("Incompatible save");
       store = null;
       engine.backup().set(replay.ram);
+      if (powerMemory) engine.power().set(replay.power);
       postMessage({ save: "Restored session · RAM autosave off" });
     }
-    const ram = engine.backup().slice();
+    const ram = engine.backup().slice(),
+      power = engine.power()?.slice();
     if (replay) {
       let pos = 0;
       while (frame < replay.frame) {
@@ -97,10 +119,14 @@ onmessage = async ({ data }) => {
       )
         throw Error("Replay diverged");
     }
+    dump = (power) =>
+      power ? engine.power()?.slice() : engine.backup().slice();
     checkpoint = () =>
       postMessage({
         checkpoint: {
           program: engine.info.program,
+          cartridge,
+          power,
           ram,
           events: Uint32Array.from(events),
           frame,
@@ -119,14 +145,27 @@ onmessage = async ({ data }) => {
       await saving;
     };
     function flush() {
-      if (!store || pending || engine.st(226) === revision) return;
+      if (!store || pending) return;
+      const next = engine.st(226),
+        nextPower = powerMemory ? engine.st(252) : 0;
+      if (next === revision && nextPower === powerRevision) return;
       pending = true;
-      const next = engine.st(226);
-      saving = store.save(engine.backup().slice()).then(
+      const internal = next !== revision ? engine.backup().slice() : null;
+      const external =
+        nextPower !== powerRevision ? engine.power().slice() : null;
+      saving = store.save(internal, external).then(
         () => {
           revision = next;
+          powerRevision = nextPower;
           pending = false;
-          postMessage({ save: "Internal memory saved." });
+          postMessage({
+            save: [
+              internal ? "Internal memory saved." : "",
+              external ? "Power Memory saved." : "",
+            ]
+              .join(" ")
+              .trim(),
+          });
         },
         () => {
           store = null;

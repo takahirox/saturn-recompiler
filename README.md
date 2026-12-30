@@ -33,9 +33,13 @@ Open **More** during play to see the renderer, GPU composition share, frame subm
 
 The player reads your files on your device. Disc images, BIOS files and generated game code stay in the browser. You can opt in to keeping local copies of your media. Use **Change** to save the current selection or search your copies by file name. **Clear** unloads a selection. **Remove** deletes the browser copy and leaves your original files intact.
 
-Use **Advanced → Export** to back up internal RAM before clearing browser data. **Save state** offers 16 slots per disc and BIOS configuration. Select **New state → Save** to capture a local preview and record your input and initial backup RAM. Loading a slot replays the session from boot, so longer sessions take longer to restore.
+Select a **Cartridge** under **More → Media** before starting or resetting. **Power Memory (512 KiB)** provides additional save space for compatible software. The 1 MiB and 4 MiB expansion RAM options provide temporary work memory, cleared on reset. The default is no cartridge.
 
-To transfer a replay, select its slot and choose **Export**. Start the matching disc and BIOS in the other browser, then choose **Save state → New state → Import** and select the `.srp` file. Choose **Load** to restore it. The file includes your initial internal saves. Keep it private. Previews, disc and BIOS files and generated code stay in the original browser.
+Use **More → Save management** or **Advanced** to select and export internal backup RAM (32 KiB) or Power Memory (512 KiB) as separate raw `.bkr` files before clearing browser data. Importing replaces only the selected memory.
+
+**Save state** offers 16 slots per disc, BIOS and cartridge configuration. Select **New state → Save** to capture a local preview and record your input and initial backup RAM. Loading a slot replays the session from boot, so longer sessions take longer to restore.
+
+To transfer a replay, select its slot and choose **Export**. Start the matching disc, BIOS and cartridge in the other browser, then choose **Save state → New state → Import** and select the `.srp` file. Choose **Load** to restore it. The file includes your initial internal saves. Keep it private. Previews, disc and BIOS files and generated code stay in the original browser.
 
 ## Development
 

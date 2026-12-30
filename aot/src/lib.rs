@@ -1,3 +1,4 @@
+mod cartridge;
 mod cd;
 pub mod disc;
 mod dsp;
@@ -132,6 +133,10 @@ pub fn read(a: u32, s: u32) -> u32 {
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub fn write(a: u32, v: u32, s: u32) {
     with(|m| m.write(a, v, s))
+}
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
+pub fn select_cartridge(kind: u32) -> u32 {
+    with(|m| m.slot.select(kind) as u32)
 }
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub fn link(_: u32) -> i32 {
@@ -279,6 +284,8 @@ pub fn stat(n: usize) -> u32 {
         242 => m.dsp.r[7],
         243 => m.dsp.r[10],
         230 => m.drive.playing as u32,
+        251 => m.slot.data.as_ptr() as u32,
+        252 => m.slot.writes,
         225 => m.ram[BUP..].as_ptr() as u32,
         226 => m.revision,
         224 => m.audio.pcm.len() as u32,

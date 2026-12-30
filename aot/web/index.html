@@ -174,6 +174,16 @@
             <input hidden id="rom" type="file" accept=".bin,.rom" />
           </section>
           <section>
+            <h2><label for="cartridge">Cartridge</label></h2>
+            <select id="cartridge">
+              <option value="0">None</option>
+              <option value="1">Power Memory (512 KiB)</option>
+              <option value="2">Expansion RAM (1 MiB)</option>
+              <option value="3">Expansion RAM (4 MiB)</option>
+            </select>
+            <p id="cart-state"></p>
+          </section>
+          <section>
             <h2>Recompiler</h2>
             <p id="cache">
               Compiles to WebAssembly and caches the result in this browser.
@@ -191,17 +201,25 @@
               >Reduce interlacing</span
             ></label
           >
-          <small>Rust / Wasm · 0.7.0</small>
+          <small>Rust / Wasm · 0.8.0</small>
         </div>
         <div id="diagnostics" tabindex="-1" hidden>
           <button id="step" disabled>Advance field</button>
           <pre id="stats"></pre>
         </div>
         <div id="storage" tabindex="-1" hidden>
-          <h2>Internal backup RAM</h2>
+          <h2>Backup memory</h2>
+          <label
+            >Manage
+            <select id="memory-kind">
+              <option value="internal">Internal (32 KiB)</option>
+              <option value="power">Power Memory (512 KiB)</option>
+            </select></label
+          >
           <label
             ><input id="persist" type="checkbox" checked /><span
-              >Save in this browser from the next launch</span
+              >Load and save backup memory in this browser from the next
+              launch</span
             ></label
           >
           <p id="saving">Shared by all discs. Use one tab at a time.</p>
@@ -252,8 +270,14 @@
           before clearing site data.
         </p>
         <p>
-          This experimental player stops at unknown SH-2 code. Disc swapping,
-          cartridges and standalone BIOS boot are unavailable.
+          Under Media, select Power Memory for extra save space or Expansion RAM
+          for additional work memory. Choose Play or Reset to connect it. Use
+          Save management to export or import internal and Power Memory saves
+          separately. Expansion RAM is cleared on reset.
+        </p>
+        <p>
+          This experimental player stops at unknown SH-2 code. Disc swapping and
+          standalone BIOS boot are unavailable.
         </p>
         <p id="offline"></p>
         <button id="check-update" hidden>Check for updates</button>
@@ -295,7 +319,7 @@
       </dialog>
       <dialog id="settings">
         <form method="dialog">
-          <h2>Player settings <small id="version">v0.7.0</small></h2>
+          <h2>Player settings <small id="version">v0.8.0</small></h2>
           <button>Close</button>
         </form>
         <button class="update" id="update" hidden>Update and reload</button>

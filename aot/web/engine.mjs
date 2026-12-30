@@ -17,17 +17,26 @@ export async function backupStore() {
   const db = await request(r);
   db.onversionchange = () => db.close();
   return {
-    async load() {
+    async load(power = false) {
       const bytes = await request(
-        db.transaction("internal").objectStore("internal").get("ram"),
+        db
+          .transaction("internal")
+          .objectStore("internal")
+          .get(power ? "power" : "ram"),
       );
-      if (bytes && (!(bytes instanceof Uint8Array) || bytes.length !== 65536))
+      if (
+        bytes &&
+        (!(bytes instanceof Uint8Array) ||
+          bytes.length !== (power ? 524288 : 65536))
+      )
         throw Error("Unexpected backup RAM size.");
       return bytes;
     },
-    save(bytes) {
+    save(bytes, power) {
       const tx = db.transaction("internal", "readwrite");
-      tx.objectStore("internal").put(bytes, "ram");
+      const store = tx.objectStore("internal");
+      if (bytes) store.put(bytes, "ram");
+      if (power) store.put(power, "power");
       return new Promise((ok, fail) => {
         tx.oncomplete = ok;
         tx.onabort = fail;
@@ -132,7 +141,13 @@ export async function media(files) {
   return { file: new Blob(bin), tracks };
 }
 
-export async function start(files, bios, mode = 1, progress = () => {}) {
+export async function start(
+  files,
+  bios,
+  mode = 1,
+  progress = () => {},
+  cartridge = 0,
+) {
   if (!crossOriginIsolated || typeof SharedArrayBuffer === "undefined")
     throw Error(
       "Open the Web player in a separate tab to enable shared memory.",
@@ -170,6 +185,8 @@ export async function start(files, bios, mode = 1, progress = () => {}) {
       throw Error(
         "Cannot read the boot area. Select a Saturn CHD, ISO or data track BIN.",
       );
+    if (cartridge && !rt.select_cartridge(cartridge))
+      throw Error("Unknown cartridge.");
     for (const t of tracks)
       if (!rt.add_track(t.start, t.end, t.source, +t.audio))
         throw Error("Invalid track information.");
@@ -189,6 +206,7 @@ export async function start(files, bios, mode = 1, progress = () => {}) {
     for (;;) {
       const key =
         "boot-v10/" +
+        (cartridge ? "cart-" + cartridge + "/" : "") +
         passes +
         "/" +
         Array.from(bytes(rt, rt.key(), 32), (x) =>
@@ -280,6 +298,7 @@ export async function start(files, bios, mode = 1, progress = () => {}) {
     info,
     st,
     backup: () => bytes(rt, st(225), 65536),
+    power: () => (cartridge === 1 ? bytes(rt, st(251), 524288) : null),
     snapshot: () => bytes(rt, st(11), st(12)),
     // Avoid concatenating plot memory and current background data in Wasm
     // only to copy the entire snapshot again into shared memory.
@@ -334,11 +353,13 @@ export async function renderer(runtime) {
     captured?.();
     const size = gpu && v.gpu_field();
     if (size) {
-      const w = size >>> 16, h = size & 65535;
+      const w = size >>> 16,
+        h = size & 65535;
       const buffer = v.memory.buffer;
       const words = new Uint32Array(buffer, output, 16)[15];
       return {
-        w, h,
+        w,
+        h,
         packet: new Uint32Array(buffer, output, words),
         sprites: new Uint16Array(buffer, v.gpu_sprites(), w * h),
         vram: new Uint8Array(buffer, input + 0x100000, 0x80000),

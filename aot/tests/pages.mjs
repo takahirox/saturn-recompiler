@@ -197,6 +197,69 @@ try {
   assert.equal(await page.innerText("#disc-name"), "colors.iso");
   await page.click("#library form button");
   console.log("PASS opt-in copy / search / reselect / remove while offline");
+  await page.setInputFiles("#disc", "build/aot/cartridge.iso");
+  for (const [cart, id, marker, workRam] of [
+    [1, 0x21, 42, 255],
+    [2, 0x5a, 255, 75],
+    [3, 0x5c, 255, 75],
+    [0, 255, 255, 255],
+  ]) {
+    await page.selectOption("#cartridge", String(cart));
+    await page.click(cart === 1 ? "#launch" : "#restart");
+    await page.waitForFunction(() =>
+      document
+        .querySelector("#saving")
+        .textContent.includes("Internal memory saved."),
+    );
+    const bytes = await page.evaluate(async () => {
+      const { backupStore } = await import("./engine.mjs");
+      const db = await backupStore(),
+        internal = await db.load(),
+        power = await db.load(true);
+      return [internal[0x401], internal[0x403], internal[0x405], power?.[2048]];
+    });
+    assert.deepEqual(bytes, [id, marker, workRam, 42]);
+  }
+  if (!(await page.isVisible("#memory-kind"))) await page.click("#advanced");
+  await page.selectOption("#memory-kind", "power");
+  const [powerCopy] = await Promise.all([
+    page.waitForEvent("download"),
+    page.click("#export"),
+  ]);
+  const powerFile = readFileSync(await powerCopy.path());
+  assert.equal(powerFile.length, 524288);
+  assert.equal(powerFile[2048], 42);
+  assert.equal(powerFile.toString("ascii", 496, 512), "BackUpRam Format");
+  powerFile[2049] = 99;
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.setInputFiles("#ram", {
+    name: "power.bkr",
+    mimeType: "application/octet-stream",
+    buffer: powerFile,
+  });
+  await page.waitForFunction(() =>
+    document
+      .querySelector("#backup-notice")
+      .textContent.includes("Memory updated"),
+  );
+  await page.selectOption("#cartridge", "1");
+  await page.click("#launch");
+  await page.waitForFunction(() =>
+    document
+      .querySelector("#saving")
+      .textContent.includes("Internal memory saved."),
+  );
+  assert.equal(
+    await page.evaluate(async () => {
+      const db = await (await import("./engine.mjs")).backupStore();
+      return (await db.load(true))[2049];
+    }),
+    99,
+  );
+  await page.click("#pause");
+  console.log(
+    "PASS compiled cartridge probe / ID / expansion buses / Power Memory persistence and file round trip",
+  );
   const mobile = await browser.newPage({
     isMobile: true,
     hasTouch: true,
