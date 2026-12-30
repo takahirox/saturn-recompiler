@@ -340,9 +340,19 @@
         <p>
           Saves initial backup RAM and input history locally. Loading replays
           from boot and takes time. Restored sessions keep existing backup RAM
-          untouched.
+          untouched. Select New state or an existing slot, then Save or Import a
+          .srp replay. Previews stay on this device.
         </p>
-        <div id="slot-list"></div>
+        <p id="slot-count"></p>
+        <div id="slot-list" role="group" aria-label="Replay slots"></div>
+        <div class="actions">
+          <button class="primary" id="save-slot" disabled>Save</button>
+          <button id="load-slot" disabled>Load</button>
+          <button id="export-slot" disabled>Export</button>
+          <button id="import-slot" disabled>Import</button>
+          <input type="file" accept=".srp" hidden id="replay-file" />
+          <button id="delete-slot" disabled>Delete</button>
+        </div>
         <p id="slot-info" role="status"></p>
       </dialog>
     </main>

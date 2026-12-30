@@ -47,3 +47,79 @@ export function blankRam() {
   data.set(new TextEncoder().encode("BackUpRam Format".repeat(4)));
   return unpackRam(data);
 }
+
+// Portable replay v1. Only the initial backup memory, input transitions and
+// verification metadata cross the file boundary. Preview pixels stay local.
+const headerSize = 112;
+const eventOffset = headerSize + 65536;
+const digestSize = 32;
+const maxBytes = 16 * 1024 * 1024;
+const fields = ["frame", "pc", "slave", "cd"];
+const magic = "SRPLAY01";
+const digest = async (bytes) =>
+  new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+
+export async function exportReplay(record) {
+  const { program, second, ram, events, date } = record;
+  if (events.byteLength + eventOffset + digestSize > maxBytes)
+    throw Error("Replay exceeds the 16 MiB file limit.");
+  const bytes = new Uint8Array(eventOffset + events.byteLength);
+  const view = new DataView(bytes.buffer);
+  bytes.set(new TextEncoder().encode(magic + program));
+  fields.forEach((key, i) => view.setUint32(72 + 4 * i, record[key], true));
+  view.setUint32(88, Number(second), true);
+  view.setFloat64(92, date, true);
+  view.setUint32(100, events.length, true);
+  bytes.set(ram, headerSize);
+  events.forEach((value, i) =>
+    view.setUint32(eventOffset + i * 4, value, true),
+  );
+  return new Blob([bytes, await digest(bytes)], {
+    type: "application/octet-stream",
+  });
+}
+
+export async function importReplay(file, program) {
+  const size = file.size - digestSize;
+  if (size < eventOffset || file.size > maxBytes || (size - eventOffset) % 8)
+    throw Error("Invalid replay size.");
+  const buffer = await file.arrayBuffer();
+  const view = new DataView(buffer);
+  const header = new TextDecoder().decode(new Uint8Array(buffer, 0, 72));
+  if (!header.startsWith(magic)) throw Error("Unknown replay format.");
+  if (header.slice(8) !== program)
+    throw Error(
+      "This replay needs a different program. Check the disc, BIOS and player version.",
+    );
+  const check = await digest(new Uint8Array(buffer, 0, size));
+  if (check.some((n, i) => n !== view.getUint8(size + i)))
+    throw Error("Damaged replay.");
+  const second = view.getUint32(88, true),
+    date = view.getFloat64(92, true);
+  const length = view.getUint32(100, true);
+  const record = { program, second: second === 1, date };
+  fields.forEach((key, i) => (record[key] = view.getUint32(72 + i * 4, true)));
+  if (
+    second > 1 ||
+    !Number.isSafeInteger(date) ||
+    date < 0 ||
+    date > 8640000000000000 ||
+    length * 4 !== size - eventOffset ||
+    !record.frame ||
+    length > record.frame * 2
+  )
+    throw Error("Invalid replay metadata.");
+  const events = new Uint32Array(length);
+  for (let i = 0; i < length; i += 2) {
+    const frame = view.getUint32(eventOffset + i * 4, true);
+    if (frame >= record.frame || (i && frame <= events[i - 2]))
+      throw Error("Invalid controller history.");
+    events[i] = frame;
+    events[i + 1] = view.getUint32(eventOffset + i * 4 + 4, true);
+  }
+  return {
+    ...record,
+    events,
+    ram: new Uint8Array(buffer.slice(headerSize, eventOffset)),
+  };
+}

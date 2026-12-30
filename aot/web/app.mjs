@@ -8,6 +8,8 @@ import {
   packRam,
   unpackRam,
   blankRam,
+  importReplay,
+  exportReplay,
 } from "./storage.mjs";
 import { PcmQueue, backupStore, media } from "./engine.mjs";
 const faults = {
@@ -96,7 +98,7 @@ async function launch(replay) {
   const surface = document.createElement("canvas");
   surface.tabIndex = 0;
   surface.setAttribute("aria-label", "Saturn");
-  document.querySelector("canvas").replaceWith(surface);
+  $("screen").querySelector("canvas").replaceWith(surface);
   const canvas = surface.transferControlToOffscreen();
 
   $("empty").hidden = true;
@@ -187,7 +189,7 @@ async function launch(replay) {
       meter.dataset.audio = JSON.stringify(
         playback ? { ...playback, context: audio.state } : null,
       );
-      $("fps").textContent = s.fps + " fps";
+      $("fps").textContent = paused ? "Paused" : s.fps + " fps";
       $("stats").textContent = [
         "Field   " + s.f + "  /  CD " + s.cd,
         "Rate " +
@@ -263,6 +265,7 @@ async function launch(replay) {
   controls();
 }
 function failure(message) {
+  saveSlot = null;
   ready = false;
   $("states").disabled = $("pause").disabled = $("step").disabled = true;
   $("launch").hidden = false;
@@ -299,6 +302,7 @@ async function stop() {
   worker = null;
   boot();
   screenLock();
+  saveSlot = null;
   ready = false;
   output?.disconnect();
   output = null;
@@ -314,7 +318,7 @@ async function stop() {
     $("restart").disabled =
       true;
   $("empty").hidden = false;
-  const screen = document.querySelector("canvas");
+  const screen = $("screen").querySelector("canvas");
   const blank = document.createElement("canvas");
   blank.tabIndex = 0;
   blank.setAttribute("aria-label", "Saturn");
@@ -347,10 +351,11 @@ function pause(value) {
   resetKeys();
   queue?.enable(!paused && !muted);
   $("pause").textContent = paused ? "Resume" : "Pause";
+  $("fps").textContent = paused ? "Paused" : "";
   $("step").disabled = !ready || !paused;
   if (!paused) {
     ctx?.resume();
-    document.querySelector("canvas").focus({ preventScroll: true });
+    $("screen").querySelector("canvas").focus({ preventScroll: true });
   }
 }
 $("pause").onclick = () => pause(!paused);
@@ -497,7 +502,7 @@ $("settings-volume").oninput = () => {
 };
 $("settings").onclose = () => {
   if (!document.querySelector("dialog[open]") && worker && !paused)
-    document.querySelector("canvas").focus({ preventScroll: true });
+    $("screen").querySelector("canvas").focus({ preventScroll: true });
 };
 for (const [id, apply] of [
   ["display-filter", (v) => ($("screen").dataset.filter = v)],
@@ -688,12 +693,7 @@ async function manageRam(action) {
     const db = await backupStore();
     if (action === "export") {
       const ram = (await db.load()) ?? blankRam();
-      const url = URL.createObjectURL(new Blob([packRam(ram)]));
-      const a = document.createElement("a");
-      a.download = "saturn-backup.bkr";
-      a.href = url;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      download(new Blob([packRam(ram)]), "saturn-backup.bkr");
       return;
     }
     const file = $("ram").files[0];
@@ -720,70 +720,208 @@ $("export").onclick = () => manageRam("export");
 $("erase").onclick = () => manageRam("erase");
 $("import").onclick = () => $("ram").click();
 $("ram").onchange = () => manageRam("import");
-async function saveReplay(record) {
-  const key = saveSlot;
+const capacity = 16;
+let listing = 0,
+  activeSlot,
+  updating = false;
+function download(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.download = name;
+  a.href = url;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+function duration(frames) {
+  const seconds = Math.floor(frames / 60);
+  const pad = (n) => String(n).padStart(2, "0");
+  return [
+    Math.floor(seconds / 3600),
+    Math.floor(seconds / 60) % 60,
+    seconds % 60,
+  ]
+    .map(pad)
+    .join(":");
+}
+async function preview() {
+  // Capture only on demand, while the player is paused.
+  const bitmap = await createImageBitmap($("screen").querySelector("canvas"));
   try {
-    await put("states", key, record);
-    $("slot-info").textContent = "Saved locally.";
-  } catch (e) {
-    $("slot-info").textContent = e.message;
+    const ctx = new OffscreenCanvas(128, 96).getContext("2d");
+    ctx.drawImage(bitmap, 0, 0, 128, 96);
+    return ctx.getImageData(0, 0, 128, 96);
   } finally {
-    saveSlot = null;
-    await slots();
+    bitmap.close();
   }
 }
-async function slots() {
-  const host = $("slot-list");
-  host.replaceChildren();
+function slotButtons() {
+  const busy = updating || !!saveSlot || !ready;
+  $("save-slot").disabled = $("import-slot").disabled = busy || !activeSlot;
+  for (const action of ["load", "export", "delete"])
+    $(action + "-slot").disabled = busy || !activeSlot?.item;
+  $("save-slot").textContent = activeSlot?.item ? "Overwrite" : "Save";
+}
+async function updateSlot(key, operation) {
+  if (updating) return;
+  updating = true;
+  slotButtons();
+  const config = session;
   try {
-    for (let i = 1; i <= 3; i++) {
-      const key = session + "/" + i;
-      const item = await get("states", key);
-      const row = document.createElement("div"),
-        tag = document.createElement("span");
-      tag.textContent =
-        i +
-        " · " +
-        (item
-          ? new Date(item.date).toLocaleString("en-US") +
-            " · " +
-            Math.floor(item.frame / 60) +
-            "s"
-          : "Empty");
-      row.className = "slot";
-      row.append(tag);
-      function button(name, fn) {
-        const b = document.createElement("button");
-        b.textContent = name;
-        b.onclick = fn;
-        row.append(b);
-      }
-      button("Save", () => {
-        if (saveSlot || !ready || (item && !confirm("Replace this slot?")))
-          return;
-        saveSlot = key;
-        worker.postMessage({ checkpoint: true });
-      });
-      if (item) {
-        button("Load", () => {
-          if (!saveSlot) {
-            $("slots").close();
-            launch(item);
-          }
-        });
-        button("Delete", async () => {
-          if (!saveSlot && confirm("Delete this slot?")) {
-            await remove("states", key);
-            await slots();
-          }
-        });
-      }
-      host.append(row);
+    const message = await operation();
+    if (config === session) {
+      $("slot-info").textContent = message;
+      await slots(key);
     }
   } catch (e) {
     $("slot-info").textContent = e.message;
+  } finally {
+    updating = false;
+    slotButtons();
   }
 }
+async function saveReplay(record) {
+  if (!saveSlot) return;
+  const { key, image } = saveSlot;
+  saveSlot = null;
+  await updateSlot(key, async () => {
+    if (!record.frame)
+      throw Error("Resume playback before saving the first field.");
+    record.preview = await image;
+    await put("states", key, record);
+    return "Saved locally.";
+  });
+}
+async function slots(preferred) {
+  const host = $("slot-list");
+  const token = ++listing;
+  host.replaceChildren();
+  activeSlot = null;
+  slotButtons();
+  try {
+    const rows = await Promise.all(
+      Array.from({ length: capacity }, async (_, i) => {
+        const key = session + "/" + (i + 1);
+        return { key, number: i + 1, item: await get("states", key) };
+      }),
+    );
+    if (token !== listing || !$("slots").open) return;
+    const used = rows
+      .filter((r) => r.item)
+      .sort((a, b) => b.item.date - a.item.date);
+    $("slot-count").textContent =
+      used.length + " of " + capacity + " slots used";
+    const next = rows.find((r) => !r.item);
+    if (next) used.unshift(next);
+    const selected = used.find((r) => r.key === preferred) || used[0];
+    for (const row of used) {
+      const b = document.createElement("button");
+      b.setAttribute("aria-pressed", "false");
+      const { item, number } = row;
+      const label = document.createElement("strong");
+      label.textContent = item
+        ? "Slot " + number + " · " + duration(item.frame)
+        : "+ New state";
+      if (item?.preview instanceof ImageData) {
+        const tile = document.createElement("canvas");
+        tile.width = 128;
+        tile.height = 96;
+        tile.setAttribute("aria-hidden", "true");
+        tile.getContext("2d").putImageData(item.preview, 0, 0);
+        b.append(tile);
+      }
+      b.append(label);
+      if (item) {
+        const time = document.createElement("span");
+        time.textContent = new Date(item.date).toLocaleString("en-US", {
+          dateStyle: "medium",
+          timeStyle: "short",
+        });
+        b.append(time);
+      }
+      b.onclick = () => {
+        host
+          .querySelector("[aria-pressed=true]")
+          ?.setAttribute("aria-pressed", "false");
+        b.setAttribute("aria-pressed", "true");
+        activeSlot = row;
+        slotButtons();
+      };
+      host.append(b);
+      if (row === selected) b.click();
+    }
+    host
+      .querySelector("[aria-pressed=true]")
+      ?.scrollIntoView({ block: "nearest" });
+  } catch (e) {
+    $("slot-info").textContent = e.message;
+  }
+}
+$("save-slot").onclick = () => {
+  if (
+    !activeSlot ||
+    saveSlot ||
+    updating ||
+    !ready ||
+    (activeSlot.item && !confirm("Replace this slot?"))
+  )
+    return;
+  saveSlot = { key: activeSlot.key, image: preview().catch(() => null) };
+  slotButtons();
+  worker.postMessage({ checkpoint: true });
+};
+$("load-slot").onclick = () => {
+  const { preview: unused, ...record } = activeSlot.item;
+  if (
+    record.frame > 3600 &&
+    !confirm(
+      "Replay " +
+        duration(record.frame) +
+        " from boot? This may take a while. Reset cancels playback.",
+    )
+  )
+    return;
+  $("slots").close();
+  launch(record);
+};
+$("delete-slot").onclick = () => {
+  if (!confirm("Delete this slot?")) return;
+  const key = activeSlot.key;
+  updateSlot(key, async () => {
+    await remove("states", key);
+    return "Slot deleted.";
+  });
+};
+$("export-slot").onclick = async () => {
+  const { item, number } = activeSlot;
+  try {
+    download(await exportReplay(item), "saturn-slot-" + number + ".srp");
+    $("slot-info").textContent = "Replay exported with the initial backup RAM.";
+  } catch (e) {
+    $("slot-info").textContent = e.message;
+  }
+};
+$("import-slot").onclick = () => {
+  $("replay-file").value = "";
+  $("replay-file").click();
+};
+$("replay-file").onchange = () => {
+  const file = $("replay-file").files[0];
+  if (!file || !activeSlot || saveSlot || updating || !ready) return;
+  const { key, item } = activeSlot;
+  const program = JSON.parse(session)[1];
+  updateSlot(key, async () => {
+    const record = await importReplay(file, program);
+    if (item && !confirm("Replace this slot with the imported replay?"))
+      return "Import canceled.";
+    await put("states", key, record);
+    return "Replay imported. Select Load to play.";
+  });
+};
+$("slots").onclose = () => {
+  ++listing;
+  activeSlot = null;
+  $("slot-list").replaceChildren();
+};
 $("states").onclick = () => {
   $("slot-info").textContent = "";
   $("settings").close();

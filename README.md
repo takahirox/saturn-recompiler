@@ -27,7 +27,9 @@ Open **More** to switch between a fixed joystick, a floating joystick and a D-pa
 
 The player reads your files on your device. Disc images, BIOS files and generated game code stay in the browser. You can opt in to keeping local copies of your media.
 
-Use **Advanced → Export** to back up internal RAM before clearing browser data. **Save state** records input and the initial backup RAM. Loading a slot replays the session from boot, so longer sessions take longer to restore.
+Use **Advanced → Export** to back up internal RAM before clearing browser data. **Save state** offers 16 slots per disc and BIOS configuration. Select **New state → Save** to capture a local preview and record your input and initial backup RAM. Loading a slot replays the session from boot, so longer sessions take longer to restore.
+
+To transfer a replay, select its slot and choose **Export**. Start the matching disc and BIOS in the other browser, then choose **Save state → New state → Import** and select the `.srp` file. Choose **Load** to restore it. The file includes your initial internal saves. Keep it private. Previews, disc and BIOS files and generated code stay in the original browser.
 
 ## Development
 

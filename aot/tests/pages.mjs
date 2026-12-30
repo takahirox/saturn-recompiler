@@ -87,7 +87,35 @@ try {
   );
   await page.click("#fullscreen");
   await page.click("#states");
+  await page.click("#save-slot");
+  await page.waitForSelector("#slot-list canvas");
+  await shot("slots");
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.click("#export-slot"),
+  ]);
+  assert.match(download.suggestedFilename(), /slot-1\.srp$/);
+  const bytes = readFileSync(await download.path());
+  const upload = () =>
+    page.setInputFiles("#replay-file", {
+      name: "test.srp",
+      mimeType: "application/octet-stream",
+      buffer: bytes,
+    });
   await page.locator("#slot-list button").first().click();
+  bytes[199] ^= 1;
+  await upload();
+  await page.getByText("Damaged replay.", { exact: true }).waitFor();
+  assert.match(await page.innerText("#slot-count"), /^1 of 16/);
+  bytes[199] ^= 1;
+  await upload();
+  await page.getByText("Replay imported.", { exact: false }).waitFor();
+  assert.match(await page.innerText("#slot-count"), /^2 of 16/);
+  assert.match(
+    await page.innerText("#slot-list [aria-pressed=true]"),
+    /Slot 2/,
+  );
+  console.log("PASS replay preview / export / reject corruption / import");
   await page.getByRole("button", { name: "Load", exact: true }).click();
   await page.waitForFunction(
     () =>

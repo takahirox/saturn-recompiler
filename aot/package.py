@@ -36,7 +36,7 @@ source = "Cargo.toml Cargo.lock cargo.sh build.sh test.sh package.py serve.py RE
 source += ["examples/analyze.rs", "examples/locate.rs"]
 source += ["src/"+n+".rs" for n in "cd disc dsp dsp_code emit fx fx_code lib machine program sound sound_code video".split()]
 source += ["site_assets.py", "isolate.js"] + ["web/"+name for name in WEB]
-source += ["tests/"+n for n in "pages.mjs audio.mjs signal.mjs browser.mjs cue.mjs fixture.py probe.mjs".split()]
+source += ["tests/"+n for n in "pages.mjs replay.mjs audio.mjs signal.mjs browser.mjs cue.mjs fixture.py probe.mjs".split()]
 manifest = []
 for kind in ("source", "web"):
     out = dest / ("orbit-rust-" + kind + ".zip")
