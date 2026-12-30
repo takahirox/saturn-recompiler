@@ -441,17 +441,84 @@ li button:first-child {
   grid-template-columns: repeat(3, 44px);
 }
 .face {
-  gap: 3px;
-  padding-top: 14px;
+  --arc: 16px;
+  gap: 3px 2px;
+  padding: 0 4px var(--arc) 0;
 }
 .face button {
   border-radius: 50%;
 }
-.face button:nth-child(3n) {
-  transform: translateY(-14px);
+.face button:nth-child(3n + 1) {
+  --drop: var(--arc);
 }
 .face button:nth-child(3n + 2) {
-  transform: translateY(-8px);
+  --drop: calc(var(--arc) * 0.28);
+}
+.face button {
+  transform: translate(var(--inset, 0), var(--drop, 0));
+}
+.face button:nth-child(n + 4) {
+  --inset: 4px;
+}
+#keys .face button:nth-child(n + 4):not(.pressed) {
+  background: #dbe6ff;
+  color: #1a3f88;
+  border-color: #afc1e5;
+}
+#keys .face button:nth-child(-n + 3):not(.pressed) {
+  font-size: 14px;
+}
+#keys .face button.pressed,
+#keys .face button.pressed:hover {
+  background: #2346a0;
+  color: white;
+}
+#keys .left,
+#keys .right {
+  padding-inline: clamp(0px, 25cqw - 71px, 25px);
+}
+#direction {
+  display: grid;
+  grid-template-columns: 1fr 1fr 0.68fr;
+  gap: 5px;
+  margin-top: 8px;
+}
+#direction button {
+  font-size: 14px;
+  padding: 6px 3px;
+}
+#direction button[aria-pressed="true"] {
+  background: var(--blue);
+  color: white;
+  border-color: var(--blue);
+}
+#version {
+  font-weight: 500;
+  margin-left: 6px;
+}
+#settings .slide-choice {
+  display: flex;
+  align-items: center;
+  min-height: 40px;
+  margin: 2px 0;
+}
+#more.has-update::after {
+  content: "";
+  position: absolute;
+  background: #d54d14;
+  width: 9px;
+  height: 9px;
+  top: 2px;
+  right: 2px;
+  border-radius: 50%;
+}
+#more {
+  position: relative;
+}
+#update {
+  margin: 6px 0;
+  width: 100%;
+  color: var(--blue);
 }
 #dpad {
   position: relative;
@@ -616,7 +683,7 @@ body:has(.expanded) {
     gap: 0;
   }
 }
-@media (orientation: landscape) and (min-width: 520px) {
+@media (orientation: landscape) and (min-width: 440px) {
   body:has(.compact) {
     padding: env(safe-area-inset-top) max(4px, env(safe-area-inset-right)) 10px
       max(4px, env(safe-area-inset-left));
@@ -638,10 +705,15 @@ body:has(.expanded) {
     align-items: center;
   }
   #player.compact.pads {
-    --rail: clamp(144px, (100vw - 133.333dvh) / 2, 184px);
+    --rail: clamp(140px, (100vw - 133.333dvh) / 2, 184px);
   }
   #player.compact :is(.play-area, .toolbar, #keys) {
     display: contents;
+  }
+  #player.compact.full {
+    padding: env(safe-area-inset-top) max(4px, env(safe-area-inset-right))
+      env(safe-area-inset-bottom) max(4px, env(safe-area-inset-left));
+    height: 100dvh;
   }
   #player.compact #stage {
     grid-area: picture;
@@ -683,8 +755,11 @@ body:has(.expanded) {
   #player.compact .right {
     grid-area: right;
   }
-  #player.compact :is(.left, .right) {
-    justify-self: center;
+  #player.compact #keys :is(.left, .right) {
+    justify-self: stretch;
+    justify-content: center;
+    padding-inline: 0;
+    padding-block: clamp(0px, 50dvh - 145px, 28px);
   }
   #player.compact #fps {
     inset: 56px auto auto 0;
@@ -718,11 +793,12 @@ body:has(.expanded) {
   #player.compact :is(#volume, #fps) {
     display: none;
   }
-  #player.compact :is(.left, .right) {
+  #player.compact #keys :is(.left, .right) {
     gap: 3px;
+    padding-block: 0;
   }
   #player.compact .face {
-    padding-top: 10px;
+    --arc: clamp(3px, 100dvh - 244px, 16px);
   }
   #player.compact :is(.play-group, .sound-group) {
     margin-top: 2px;
@@ -791,4 +867,24 @@ body:has(.expanded) {
 #performance span {
   font-size: 13px;
   color: var(--muted);
+}
+
+@media (orientation: portrait) {
+  #player.compact.full {
+    padding: max(8px, env(safe-area-inset-top))
+      max(12px, env(safe-area-inset-right))
+      max(8px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  }
+  #player.compact.full #status {
+    display: none;
+  }
+  #player.compact.full #stage {
+    border-radius: 0;
+  }
+  #player.compact.full .play-area {
+    flex: 0 1 calc(75cqw + 236px);
+  }
+  #player.compact.full:not(.pads) .play-area {
+    flex-basis: calc(75cqw + 12px);
+  }
 }

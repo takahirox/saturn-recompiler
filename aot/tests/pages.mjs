@@ -15,6 +15,7 @@ const types = {
   webmanifest: "application/manifest+json",
 };
 const requests = [];
+let nextRelease = false;
 const server = createServer((req, res) => {
   requests.push([req.method, req.url]);
   const path = req.url.slice(prefix.length) || "index.html";
@@ -25,6 +26,12 @@ const server = createServer((req, res) => {
     !existsSync("dist/aot/" + path)
   )
     return res.writeHead(404).end();
+  if (nextRelease && path === "isolate.js") {
+    res
+      .writeHead(200, { "Content-Type": "text/javascript" })
+      .end(readFileSync("dist/aot/isolate.js", "utf8") + "\n// Test update");
+    return;
+  }
   res
     .writeHead(200, { "Content-Type": types[path.split(".").at(-1)] })
     .end(readFileSync("dist/aot/" + path));
@@ -271,6 +278,17 @@ try {
   const a = await point('[data-bit="400"]', 2);
   const b = await point('[data-bit="100"]', 2);
   const diag = await point("#dpad", 1, 32, -32);
+  // Start in neutral space beside both controls, slide in, then release in a gap.
+  const beside = await point("#dpad", 1, 73, 0);
+  const beforeA = { ...a, x: a.x - 33 };
+  await touch("touchStart", beside, beforeA);
+  await pressed();
+  await touch("touchMove", diag, a);
+  await pressed("8000", "1000", "400");
+  await touch("touchMove", diag, beforeA);
+  await pressed("8000", "1000");
+  await touch("touchEnd");
+  await pressed();
   await touch("touchStart", diag, a);
   await pressed("8000", "1000", "400");
   await touch("touchMove", diag, b);
@@ -286,9 +304,15 @@ try {
   assert.match(await mobile.innerText("#video-mode"), /WebGPU|Canvas 2D/);
   if (process.env.SHOTS)
     await mobile.screenshot({ path: "build/pages/settings.png" });
-  await mobile.selectOption("#direction", "floating");
+  await mobile.tap("#direction [data-mode=floating]");
   await mobile.uncheck("#slide");
   await mobile.tap("#settings form button");
+  await touch("touchStart", beside);
+  await pressed();
+  await touch("touchMove", await point("#dpad", 1, 42, 0));
+  await pressed("4000");
+  await touch("touchEnd");
+  await pressed();
   assert.equal(await mobile.innerText("#pause"), "Pause");
   await touch("touchStart", diag, a);
   await pressed("400");
@@ -297,7 +321,7 @@ try {
   await touch("touchEnd");
   await pressed();
   await mobile.tap("#more");
-  await mobile.selectOption("#direction", "dpad");
+  await mobile.tap("#direction [data-mode=dpad]");
   await mobile.tap("#settings form button");
   await touch("touchStart", await point('[data-bit="2000"]', 1));
   await pressed("2000");
@@ -305,6 +329,47 @@ try {
   await pressed();
   await mobile.tap("#fullscreen");
   await mobile.waitForSelector("#player.full");
+  for (const [width, height] of [
+    [851, 393],
+    [393, 851],
+    [480, 300],
+    [851, 393],
+  ]) {
+    await mobile.setViewportSize({ width, height });
+    await mobile.waitForFunction((w) => innerWidth === w, width);
+    const box = async (selector) => mobile.locator(selector).boundingBox();
+    const image = await box("#screen"),
+      pad = await box("#dpad"),
+      face = await box(".face");
+    if (width > height) {
+      assert(
+        pad.x + pad.width <= image.x && face.x >= image.x + image.width - 1,
+      );
+      assert(image.width >= Math.min(width - 302, ((height - 16) * 4) / 3));
+    } else {
+      assert(
+        pad.y >= image.y + image.height - 1 &&
+          face.y >= image.y + image.height - 1,
+      );
+    }
+    for (const sel of [
+      "#more",
+      "#fullscreen",
+      "#start-pad",
+      "#dpad",
+      ".face",
+    ]) {
+      const b = await box(sel);
+      assert(
+        b.x >= 0 &&
+          b.y >= 0 &&
+          b.x + b.width <= width + 1 &&
+          b.y + b.height <= height + 1,
+        sel + " clipped at " + width,
+      );
+    }
+  }
+
   await mobile.tap("#more");
   await mobile.selectOption("#touch", "off");
   await mobile.tap("#settings form button");
@@ -321,6 +386,26 @@ try {
     document.querySelector("#stats").textContent.includes("Canvas 2D"),
   );
   console.log("PASS software renderer selection");
+  if (!live) {
+    nextRelease = true;
+    await mobile.tap("#more");
+    await mobile.tap("[data-open=manual]");
+    await mobile.tap("#check-update");
+    await mobile.tap("#manual form button");
+    await mobile.tap("#more");
+    await mobile.waitForSelector("#update");
+    mobile.once("dialog", (dialog) => dialog.accept());
+    await Promise.all([mobile.waitForEvent("load"), mobile.tap("#update")]);
+    await mobile.waitForFunction(
+      () =>
+        crossOriginIsolated &&
+        document.querySelector("#offline")?.textContent.includes("ready"),
+    );
+    assert.equal(await mobile.getAttribute("#dpad", "data-mode"), "dpad");
+    console.log(
+      "PASS controlled offline player update / preserved preferences",
+    );
+  }
   assert.deepEqual(errors, []);
   if (!live)
     assert(

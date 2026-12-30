@@ -28,6 +28,10 @@ self.oninstall = (event) => {
     ),
   );
 };
+// Only replace the active player after an explicit request or after all tabs close.
+self.onmessage = (event) => {
+  if (event.data === "activate") event.waitUntil(self.skipWaiting());
+};
 self.onactivate = (event) => {
   event.waitUntil(
     (async () => {

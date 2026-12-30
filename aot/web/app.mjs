@@ -526,6 +526,27 @@ $("settings").onclose = () => {
   if (!document.querySelector("dialog[open]") && worker && !paused)
     $("screen").querySelector("canvas").focus({ preventScroll: true });
 };
+const modes = [...$("direction").querySelectorAll("button")];
+function direction(mode) {
+  resetKeys();
+  $("dpad").dataset.mode = mode;
+  for (const button of modes)
+    button.setAttribute("aria-pressed", String(mode === button.dataset.mode));
+}
+let preferred = "fixed";
+try {
+  preferred = localStorage.getItem("orbit-ui:direction") || preferred;
+} catch {}
+direction(
+  modes.some((b) => b.dataset.mode === preferred) ? preferred : "fixed",
+);
+for (const button of modes)
+  button.onclick = () => {
+    direction(button.dataset.mode);
+    try {
+      localStorage.setItem("orbit-ui:direction", button.dataset.mode);
+    } catch {}
+  };
 for (const [id, apply] of [
   ["display-filter", (v) => ($("screen").dataset.filter = v)],
   [
@@ -541,13 +562,6 @@ for (const [id, apply] of [
     },
   ],
   ["touch", layout],
-  [
-    "direction",
-    (v) => {
-      resetKeys();
-      $("dpad").dataset.mode = v;
-    },
-  ],
   ["awake", screenLock],
   ["slide", () => {}],
   ["progressive", () => controls()],
@@ -1106,7 +1120,44 @@ async function isolation() {
       return;
     }
     sessionStorage.removeItem(token);
+    const offer = () => {
+      if (!reg.waiting) return;
+      $("update").hidden = false;
+      $("more").classList.add("has-update");
+      $("offline").textContent = "A new version is ready. Open More to update.";
+    };
+    const watch = () => reg.installing?.addEventListener("statechange", offer);
+    reg.addEventListener("updatefound", watch);
+    $("check-update").hidden = false;
+    $("check-update").onclick = async () => {
+      try {
+        await reg.update();
+        $("offline").textContent = reg.installing
+          ? "Downloading update…"
+          : "Update check complete.";
+        offer();
+      } catch {
+        $("offline").textContent =
+          "Unable to check for updates. Try again when online.";
+      }
+    };
+    $("update").onclick = async () => {
+      if (worker && !confirm("Stop playback and reload the updated player?"))
+        return;
+      $("update").disabled = true;
+      ++revision;
+      await stop();
+      if (!reg.waiting) return location.reload();
+      navigator.serviceWorker.addEventListener(
+        "controllerchange",
+        () => location.reload(),
+        { once: true },
+      );
+      reg.waiting.postMessage("activate");
+    };
     $("offline").textContent = "Player ready for offline use.";
+    watch();
+    offer();
   } catch {
     $("offline").textContent = "Offline cache unavailable.";
     if (!crossOriginIsolated) $("status").textContent = problem;

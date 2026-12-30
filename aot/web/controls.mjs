@@ -42,18 +42,19 @@ export function setupControls(send, enabled) {
   const pad = $("dpad");
   let stick = null;
   function releaseStick() {
-    if (stick) press(stick.id, 0);
     stick = null;
     pad.style.removeProperty("--x");
     pad.style.removeProperty("--y");
   }
   function reset() {
     held.clear();
+    contacts.clear();
     releaseStick();
     press("reset", 0);
     send(0, true);
   }
   addEventListener("blur", reset);
+  screen.orientation?.addEventListener("change", reset);
   addEventListener("keydown", (e) => {
     if (
       !enabled() ||
@@ -69,58 +70,121 @@ export function setupControls(send, enabled) {
     if (!e.repeat) press(e.code, keys[e.code]);
   });
   addEventListener("keyup", (e) => press(e.code, 0));
-  function direction(e) {
-    if (e.pointerId !== stick?.id) return;
-    const dx = e.clientX - stick.x,
-      dy = e.clientY - stick.y;
-    const distance = Math.hypot(dx, dy);
-    const radius = stick.width * 0.29;
-    const scale = radius / Math.max(distance, radius);
-    pad.style.setProperty("--x", dx * scale + "px");
-    pad.style.setProperty("--y", dy * scale + "px");
-    const threshold = Math.max(stick.width * 0.09, distance * 0.38268343);
-    const horizontal =
-      Math.abs(dx) >= threshold ? (dx < 0 ? 0x4000 : 0x8000) : 0;
-    const vertical = Math.abs(dy) >= threshold ? (dy < 0 ? 0x1000 : 0x2000) : 0;
-    press(e.pointerId, horizontal | vertical);
+  // Pick the actual contact under the finger. Touch browsers can retarget
+  // pointerdown to a button next to the contact, including across a gap.
+  const player = $("player"),
+    contacts = new Map();
+  const octants = [
+    0x8000, 0xa000, 0x2000, 0x6000, 0x4000, 0x5000, 0x1000, 0x9000,
+  ];
+  function steer(e, contact) {
+    const mode = pad.dataset.mode;
+    const box = contact.box;
+    const cx = box.left + box.width / 2,
+      cy = box.top + box.height / 2;
+    const x = e.clientX - cx,
+      y = e.clientY - cy;
+    if (mode === "dpad") {
+      const inside =
+        Math.abs(x) <= box.width / 2 && Math.abs(y) <= box.height / 2;
+      const mask =
+        (Math.abs(x) > box.width / 6 ? (x < 0 ? 0x4000 : 0x8000) : 0) |
+        (Math.abs(y) > box.height / 6 ? (y < 0 ? 0x1000 : 0x2000) : 0);
+      press(e.pointerId, inside ? mask : 0);
+      return;
+    }
+    if (!contact.origin) {
+      if (mode === "fixed" && Math.hypot(x, y) > box.width / 2) return;
+      contact.origin = mode === "floating" ? [x, y] : [0, 0];
+    }
+    const [ox, oy] = contact.origin,
+      dx = x - ox,
+      dy = y - oy;
+    const distance = Math.hypot(dx, dy),
+      limit = box.width * 0.27;
+    const clamp = (v) => Math.min(limit, Math.max(-limit, v));
+    const offset = (start, delta) =>
+      clamp(clamp(start) + (delta * limit) / Math.max(distance, limit)) + "px";
+    pad.style.setProperty("--x", offset(ox, dx));
+    pad.style.setProperty("--y", offset(oy, dy));
+    // Separate the entry and exit thresholds to keep small thumb tremors
+    // from toggling directions, including near diagonal boundaries.
+    const old = held.get(e.pointerId);
+    if (distance < (old ? 8 : 12)) return press(e.pointerId, 0);
+    const angle = (Math.atan2(dy, dx) * 4) / Math.PI;
+    const prev = octants.indexOf(old);
+    if (prev !== -1 && Math.cos(((angle - prev) * Math.PI) / 4) > 0.88) return;
+    press(e.pointerId, octants[(Math.round(angle) + 8) % 8]);
   }
-  pad.onpointerdown = (e) => {
-    if (!enabled() || stick) return;
-    e.preventDefault();
-    const box = pad.getBoundingClientRect();
-    const floating = $("direction").value === "floating";
-    stick = {
-      id: e.pointerId,
-      width: box.width,
-      x: floating ? e.clientX : box.left + box.width / 2,
-      y: floating ? e.clientY : box.top + box.height / 2,
-    };
-    pad.setPointerCapture(e.pointerId);
-    direction(e);
-  };
-  pad.onpointermove = direction;
-  pad.onlostpointercapture =
-    pad.onpointercancel =
-    pad.onpointerup =
-      (e) => {
-        if (stick?.id === e.pointerId) releaseStick();
-      };
-  pad.oncontextmenu = (e) => e.preventDefault();
+  function faceBit(target) {
+    return target?.matches(".face button")
+      ? parseInt(target.dataset.bit, 16)
+      : 0;
+  }
+  player.addEventListener(
+    "pointerdown",
+    (e) => {
+      if (!enabled() || e.button !== 0) return;
+      const target = document.elementFromPoint(e.clientX, e.clientY);
+      const side = target?.closest("#keys .left, #keys .right");
+      if (!side) return;
+      e.preventDefault();
+      const heldButton = target.matches(".left > button, .right > button");
+      const kind = heldButton
+        ? "hold"
+        : side.classList.contains("left")
+          ? "direction"
+          : "face";
+      const contact = { kind };
+      const id = e.pointerId;
+      if (kind === "direction") {
+        if (stick !== null) return;
+        if (pad.dataset.mode !== "dpad") stick = id;
+        contact.box = pad.getBoundingClientRect();
+        steer(e, contact);
+      } else
+        press(
+          id,
+          heldButton ? parseInt(target.dataset.bit, 16) : faceBit(target),
+        );
+      contacts.set(id, contact);
+      side.setPointerCapture(id);
+    },
+    true,
+  );
+  player.addEventListener("pointermove", (e) => {
+    const contact = contacts.get(e.pointerId);
+    if (!contact || !enabled()) return;
+    if (contact.kind === "direction") steer(e, contact);
+    if (contact.kind === "face" && $("slide").checked)
+      press(
+        e.pointerId,
+        faceBit(document.elementFromPoint(e.clientX, e.clientY)),
+      );
+  });
+  for (const type of ["lostpointercapture", "pointercancel", "pointerup"])
+    player.addEventListener(type, (e) => {
+      if (!contacts.delete(e.pointerId)) return;
+      if (e.pointerId === stick) releaseStick();
+      press(e.pointerId, 0);
+    });
+  // Prevent a retargeted touch from synthesizing an unrelated toolbar click.
+  player.addEventListener(
+    "touchstart",
+    (e) => {
+      if (
+        e.cancelable &&
+        [...e.changedTouches].some((t) =>
+          document.elementFromPoint(t.clientX, t.clientY)?.closest("#keys"),
+        )
+      )
+        e.preventDefault();
+    },
+    { passive: false },
+  );
+  $("keys").oncontextmenu = (e) => e.preventDefault();
   for (const b of buttons) {
     b.tabIndex = -1;
-    if (!pad.contains(b) && !b.closest(".face")) {
-      b.onpointerdown = (e) => {
-        if (!enabled()) return;
-        e.preventDefault();
-        b.setPointerCapture(e.pointerId);
-        press(e.pointerId, parseInt(b.dataset.bit, 16));
-      };
-      b.onlostpointercapture =
-        b.onpointercancel =
-        b.onpointerup =
-          (e) => press(e.pointerId, 0);
-      b.oncontextmenu = (e) => e.preventDefault();
-    }
     b.onclick = (e) => {
       if (!e.detail && enabled()) {
         press(b, parseInt(b.dataset.bit, 16));
@@ -128,29 +192,6 @@ export function setupControls(send, enabled) {
       }
     };
   }
-  const face = document.querySelector("#keys .face");
-  const hitButton = (e) => {
-    const hit = document.elementFromPoint(e.clientX, e.clientY);
-    press(
-      e.pointerId,
-      hit?.matches(".face [data-bit]") ? parseInt(hit.dataset.bit, 16) : 0,
-    );
-  };
-  face.onpointerdown = (e) => {
-    if (!enabled()) return;
-    e.preventDefault();
-    face.setPointerCapture(e.pointerId);
-    hitButton(e);
-  };
-  face.onpointermove = (e) => {
-    if (enabled() && face.hasPointerCapture(e.pointerId) && $("slide").checked)
-      hitButton(e);
-  };
-  face.onlostpointercapture =
-    face.onpointercancel =
-    face.onpointerup =
-      (e) => press(e.pointerId, 0);
-  face.oncontextmenu = (e) => e.preventDefault();
   const map = [
     1024, 256, 512, 64, 32, 16, 128, 8, 0, 2048, 0, 0, 4096, 8192, 16384, 32768,
   ];

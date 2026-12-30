@@ -191,7 +191,7 @@
               >Reduce interlacing</span
             ></label
           >
-          <small>Rust / Wasm · 0.6.0</small>
+          <small>Rust / Wasm · 0.7.0</small>
         </div>
         <div id="diagnostics" tabindex="-1" hidden>
           <button id="step" disabled>Advance field</button>
@@ -232,8 +232,9 @@
         </p>
         <p>
           On small screens, open More for Reset, Save state and the display
-          filter. Choose a D-pad or joystick under Controller. A floating
-          joystick starts where you first touch the circle. Drag between face
+          filter. Choose a D-pad or joystick at the top of More. A floating
+          joystick starts under your thumb anywhere in the left pad area. You
+          can start beside the controls and slide onto them. Drag between face
           buttons to switch buttons. Slide into a gap to release. Turn off slide
           input to hold the first button until you lift your finger.
         </p>
@@ -255,6 +256,7 @@
           cartridges and standalone BIOS boot are unavailable.
         </p>
         <p id="offline"></p>
+        <button id="check-update" hidden>Check for updates</button>
         <p>
           <a href="./THIRD-PARTY.txt" target="_blank" rel="noopener"
             >Third-party notices</a
@@ -293,9 +295,19 @@
       </dialog>
       <dialog id="settings">
         <form method="dialog">
-          <h2>Player settings</h2>
+          <h2>Player settings <small id="version">v0.7.0</small></h2>
           <button>Close</button>
         </form>
+        <button class="update" id="update" hidden>Update and reload</button>
+        <div id="direction" role="group" aria-label="Direction control">
+          <button data-mode="fixed">Fixed joystick</button>
+          <button data-mode="floating">Floating joystick</button>
+          <button data-mode="dpad">D-pad</button>
+        </div>
+        <label class="slide-choice"
+          ><input id="slide" type="checkbox" checked />Slide between action
+          buttons</label
+        >
         <div id="performance" hidden>
           <strong id="video-mode"></strong>
           <span id="video-rate"></span>
@@ -318,18 +330,6 @@
             <option value="on">Always</option>
             <option value="off">Off</option>
           </select></label
-        >
-        <label
-          >Direction control
-          <select id="direction">
-            <option value="fixed">Fixed joystick</option>
-            <option value="floating">Floating joystick</option>
-            <option value="dpad">D-pad</option>
-          </select>
-        </label>
-        <label
-          ><input id="slide" type="checkbox" checked />Slide between action
-          buttons</label
         >
         <label
           ><input id="second" type="checkbox" /><span

@@ -13,7 +13,7 @@ An experimental Sega Saturn static recompiler written in Rust. It translates cod
 
 Use a gamepad, touch controls or the keyboard. In landscape on a phone, the controls sit on either side of the picture. Rotate to portrait to move them below it.
 
-Open **More** to switch between a fixed joystick, a floating joystick and a D-pad. Slide between action buttons or hold several at once. You can also hide the pads, connect a second controller or keep the screen awake. On smaller screens, **More** also contains Reset, Save state and the display filter.
+The first row of **More** switches between **Fixed joystick**, **Floating joystick** and **D-pad**. Fixed uses the center of the circle. Floating measures from the initial contact, including starts beside the pad. Slide onto or between the curved action buttons, move into a gap to release, or hold several at once. You can also hide the pads, connect a second controller or keep the screen awake. On smaller screens, **More** also contains Reset, Save state and the display filter.
 
 | Saturn control | Keyboard |
 | --- | --- |
@@ -22,6 +22,8 @@ Open **More** to switch between a fixed joystick, a floating joystick and a D-pa
 | A, B, C | Z, X, C |
 | X, Y, Z | A, S, D |
 | L, R | Q, W |
+
+Check the version in **More**. Use **Help → Check for updates** while online, then **More → Update and reload** when an update is ready. For older versions without this option, close all player tabs and the installed app, then reopen the demo. Your saves stay in browser storage.
 
 ## Check playback
 
