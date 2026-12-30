@@ -166,6 +166,30 @@ try {
   await page.click("#disc-clear");
   await page.waitForFunction(() => document.querySelector("#launch").disabled);
   console.log("PASS offline media library and local Wasm cache");
+  await page.setInputFiles("#disc", "build/aot/backup.iso");
+  await page.waitForFunction(() =>
+    document.querySelector("#disc-state").textContent.includes("Session only"),
+  );
+  await page.click("#disc-drop [data-picker=disc]");
+  await page.click("#keep-current");
+  await page.waitForSelector("#filter-copies");
+  assert.match(await page.innerText("#library-size"), /2 copies/);
+  assert.match(await page.innerText("#disc-state"), /Saved in browser/);
+  await shot("library");
+  await page.fill("#filter-copies", "COLORS");
+  assert.equal(await page.locator("#copies li:visible").count(), 1);
+  await page.locator("#copies li:visible button").first().click();
+  await page.waitForSelector("#library", { state: "hidden" });
+  assert.equal(await page.innerText("#disc-name"), "colors.iso");
+  await page.click("#disc-drop [data-picker=disc]");
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Remove backup.iso" }).click();
+  await page.waitForFunction(() =>
+    document.querySelector("#library-size").textContent.includes("1 copy"),
+  );
+  assert.equal(await page.innerText("#disc-name"), "colors.iso");
+  await page.click("#library form button");
+  console.log("PASS opt-in copy / search / reselect / remove while offline");
   const mobile = await browser.newPage({
     isMobile: true,
     hasTouch: true,
@@ -255,6 +279,13 @@ try {
   await pressed();
   await mobile.tap("#more");
   assert(await mobile.isVisible("#settings #states"));
+  await mobile.waitForFunction(() =>
+    document.querySelector("#video-rate").textContent.includes("fields/s"),
+  );
+  assert.match(await mobile.innerText("#video-rate"), /fields\/s/);
+  assert.match(await mobile.innerText("#video-mode"), /WebGPU|Canvas 2D/);
+  if (process.env.SHOTS)
+    await mobile.screenshot({ path: "build/pages/settings.png" });
   await mobile.selectOption("#direction", "floating");
   await mobile.uncheck("#slide");
   await mobile.tap("#settings form button");
@@ -283,6 +314,13 @@ try {
   console.log(
     "PASS portrait / landscape / multitouch / slide / floating stick / fullscreen",
   );
+  await mobile.tap("#more");
+  await mobile.selectOption("#renderer", "software");
+  await mobile.tap("#restart");
+  await mobile.waitForFunction(() =>
+    document.querySelector("#stats").textContent.includes("Canvas 2D"),
+  );
+  console.log("PASS software renderer selection");
   assert.deepEqual(errors, []);
   if (!live)
     assert(

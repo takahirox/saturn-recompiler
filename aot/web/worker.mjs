@@ -3,6 +3,7 @@ const pad = new Pad();
 let step = false,
   checkpoint,
   finish;
+let restartMeter = false;
 let paused = false,
   muted = false,
   progressive = true;
@@ -22,6 +23,7 @@ onmessage = async ({ data }) => {
   }
   if (data.control) {
     pad.update(data.pad, data.reset || data.paused || paused);
+    if (paused !== data.paused) restartMeter = true;
     ({ paused, muted, progressive } = data);
     return;
   }
@@ -188,6 +190,12 @@ onmessage = async ({ data }) => {
             progress = performance.now();
           }
         }
+        if (restartMeter) {
+          restartMeter = false;
+          last = deadline = performance.now();
+          seq = Atomics.load(flags, 1);
+          lastField = frame;
+        }
         const single = step && paused;
         step = false;
         const input = pad.sample() >>> 0;
@@ -232,10 +240,13 @@ onmessage = async ({ data }) => {
               directPeak,
               progressive,
               rate:
-                f === 1
+                now - last < 50
                   ? "…"
                   : Math.round(((f - lastField) * 1000) / (now - last)),
-              fps: Math.round(((drawn - seq) * 1000) / (now - last)),
+              fps:
+                now - last < 50
+                  ? "…"
+                  : Math.round(((drawn - seq) * 1000) / (now - last)),
             },
           });
           slotStarts = directPeak = 0;

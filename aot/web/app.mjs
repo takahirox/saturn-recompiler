@@ -21,6 +21,8 @@ const faults = {
   9: "Could not read the disc sector",
 };
 const $ = (id) => document.getElementById(id);
+const forceSoftware =
+  new URLSearchParams(location.search).get("video") === "software";
 const chosen = { disc: [], rom: [] };
 let ready = false,
   session = "",
@@ -190,6 +192,32 @@ async function launch(replay) {
         playback ? { ...playback, context: audio.state } : null,
       );
       $("fps").textContent = paused ? "Paused" : s.fps + " fps";
+      const backend = !s.drawn
+        ? "Waiting for the first frame…"
+        : ["Wasm · Canvas 2D", "Wasm · WebGPU display", "WebGPU composition"][
+            s.backend
+          ];
+      const share = s.drawn ? Math.round((100 * s.gpuFrames) / s.drawn) : 0;
+      $("performance").hidden = false;
+      $("video-mode").textContent =
+        s.drawn && s.backend
+          ? "WebGPU · " + share + "% of frames composed on GPU"
+          : backend;
+      $("video-rate").textContent =
+        s.fps === "…"
+          ? "Measuring playback…"
+          : s.rate + " fields/s · " + s.fps + " frames/s submitted";
+      $("audio-rate").textContent = muted
+        ? "Audio muted"
+        : audio.state !== "running"
+          ? "Audio " + audio.state
+          : playback
+            ? "Audio buffer " +
+              playback.queued +
+              " ms · " +
+              playback.underruns +
+              " underruns"
+            : "Scheduled audio";
       $("stats").textContent = [
         "Field   " + s.f + "  /  CD " + s.cd,
         "Rate " +
@@ -206,13 +234,7 @@ async function launch(replay) {
             " ms) / overruns " +
             playback.overruns
           : "Scheduled audio",
-        ["Wasm · Canvas 2D", "Wasm · WebGPU display", "WebGPU composition"][
-          s.backend
-        ] +
-          " · GPU fields " +
-          s.gpuFrames +
-          " / " +
-          s.drawn,
+        backend + " · GPU fields " + s.gpuFrames + " / " + s.drawn,
         "Master  " + hex(s.master),
         "Slave   " + hex(s.slave),
         "68000   " +
@@ -252,8 +274,7 @@ async function launch(replay) {
       file,
       bios,
       canvas,
-      software:
-        new URLSearchParams(location.search).get("video") === "software",
+      software: forceSoftware || $("renderer").value === "software",
       audioMemory: queue?.memory,
       mode: 1,
       persist: $("persist").checked && !replay,
@@ -324,6 +345,7 @@ async function stop() {
   blank.setAttribute("aria-label", "Saturn");
   screen.replaceWith(blank);
   $("stats").textContent = $("fps").textContent = "";
+  $("performance").hidden = true;
 }
 function updateVolume() {
   const level = +$("volume").value;
@@ -506,6 +528,18 @@ $("settings").onclose = () => {
 };
 for (const [id, apply] of [
   ["display-filter", (v) => ($("screen").dataset.filter = v)],
+  [
+    "renderer",
+    () => {
+      $("renderer").disabled = forceSoftware;
+      $("renderer-note").textContent = forceSoftware
+        ? "The URL requests software rendering."
+        : !navigator.gpu
+          ? "WebGPU is unavailable in this browser."
+          : "";
+      if (forceSoftware) $("renderer").value = "software";
+    },
+  ],
   ["touch", layout],
   [
     "direction",
@@ -554,8 +588,9 @@ function showMedia(kind, files, key) {
   chosen[kind] = files;
   current[kind] = key;
   $(kind + "-name").textContent =
-    files.map((f) => f.name).join(" · ") ||
+    mediaLabel(files.map((f) => f.name)) ||
     (kind === "disc" ? "No disc selected." : "No BIOS selected.");
+  mediaStatus(kind);
   $(kind + "-clear").disabled = !files.length;
   const b = document.querySelector("aside [data-picker=" + kind + "]");
   b.textContent = files.length ? "Change" : "Insert";
@@ -594,13 +629,12 @@ async function choose(kind, files, key = null, save = false) {
   showMedia(kind, files, key);
   $("library").close();
   try {
-    if (save && files.length) {
-      key = mediaId(kind, files);
-      await put("media", key, files);
-      current[kind] = key;
-    }
     if (key) await put("selection", kind, key);
-    else await remove("selection", kind);
+    else {
+      await remove("selection", kind);
+      if (save && files.length && chosen[kind] === files)
+        await keepCopy(kind, files);
+    }
   } catch {
     $("status").textContent = "Session only. Local copy could not be saved.";
   }
@@ -615,54 +649,158 @@ async function library(kind) {
     kind === "disc" ? "CHD · ISO · BIN · CUE + BIN" : "Japanese BIOS · 512 KiB";
   $("remember").checked = false;
   openPanel("library");
+  await copies(kind);
+}
+function sizeLabel(bytes) {
+  if (bytes < 1024) return bytes + " B";
+  const shift = bytes < 1048576 ? 10 : bytes < 1073741824 ? 20 : 30;
+  return (
+    (bytes / 2 ** shift).toFixed(1) +
+    " " +
+    { 10: "KiB", 20: "MiB", 30: "GiB" }[shift]
+  );
+}
+function mediaLabel(names) {
+  return names.length > 1
+    ? (names.find((n) => /\.cue$/i.test(n)) ?? names[0]) +
+        " + " +
+        (names.length - 1) +
+        " more"
+    : names[0];
+}
+function mediaStatus(kind, message) {
+  const files = chosen[kind];
+  const size = files.reduce((total, f) => total + f.size, 0);
+  $(kind + "-state").textContent = files.length
+    ? sizeLabel(size) +
+      " · " +
+      (message || (current[kind] ? "Saved in browser" : "Session only"))
+    : "";
+}
+const filter = $("filter-copies");
+filter.oninput = () => {
+  const term = filter.value.toLowerCase().trim();
+  const rows = [...$("copies").children];
+  for (const li of rows) li.hidden = !li.dataset.names.includes(term);
+  $("empty-copies").hidden = !rows.length || rows.some((li) => !li.hidden);
+};
+let libraryRevision = 0;
+async function copies(kind) {
+  const version = ++libraryRevision;
+  const matches = () => version === libraryRevision && $("library").open;
+  $("copies").replaceChildren();
+  filter.hidden = $("empty-copies").hidden = true;
+  filter.value = "";
+  const keep = $("keep-current");
+  keep.hidden = !chosen[kind].length || !!current[kind];
+  keep.disabled = false;
+  keep.textContent =
+    kind === "disc" ? "Save current disc" : "Save current BIOS";
+  keep.onclick = async () => {
+    keep.disabled = true;
+    const files = chosen[kind];
+    try {
+      await keepCopy(kind, files);
+      if (matches()) await copies(kind);
+    } catch {
+      if (matches()) {
+        keep.disabled = false;
+        $("library-note").textContent =
+          "Could not save a browser copy. Check available space.";
+      }
+    }
+  };
+  $("library-size").textContent = "Checking browser storage…";
   try {
     const keys = await list(kind);
-    if (picker !== kind) return;
+    if (!matches()) return;
+    let total = 0;
     for (const key of keys) {
       const li = document.createElement("li"),
         pick = document.createElement("button"),
         del = document.createElement("button");
-      pick.textContent = JSON.parse(key.slice(kind.length + 1))
-        .map(([name]) => name)
-        .join(" · ");
-      pick.setAttribute("aria-pressed", String(current[kind] === key));
+      const files = JSON.parse(key.slice(kind.length + 1));
+      const names = files.map(([name]) => name);
+      const size = files.reduce((n, entry) => n + entry[1], 0);
+      total += size;
+      const active = current[kind] === key;
+      li.dataset.names = names.join(" ").toLowerCase();
+      pick.textContent = mediaLabel(names);
+      const detail = document.createElement("span");
+      detail.textContent = sizeLabel(size) + (active ? " · Selected" : "");
+      pick.append(detail);
+      pick.setAttribute("aria-pressed", String(active));
       pick.onclick = async () => {
+        if (active) return $("library").close();
         const files = await get("media", key).catch(() => null);
+        if (!matches()) return;
         if (files) await choose(kind, files, key);
         else $("library-note").textContent = "Copy unavailable";
       };
       del.textContent = "Remove";
+      del.setAttribute("aria-label", "Remove " + names[0]);
       del.onclick = async () => {
-        if (!confirm("Remove this browser copy only?")) return;
+        if (
+          !confirm(
+            active
+              ? "Remove this browser copy and clear the selection? Playback will stop."
+              : "Remove this browser copy only?",
+          )
+        )
+          return;
         try {
           await remove("media", key);
           if (current[kind] === key) await choose(kind, []);
-          li.remove();
+          if (matches()) await copies(kind);
         } catch (e) {
-          $("library-note").textContent = e.message;
+          if (matches()) $("library-note").textContent = e.message;
         }
       };
       li.append(pick, del);
       $("copies").append(li);
     }
+    filter.hidden = keys.length < 2;
+    $("library-size").textContent = keys.length
+      ? keys.length +
+        (keys.length === 1 ? " copy" : " copies") +
+        " · " +
+        sizeLabel(total)
+      : "No saved copies yet.";
   } catch {
-    $("library-note").textContent = "Local library unavailable.";
+    if (matches()) $("library-size").textContent = "Local library unavailable.";
+  }
+}
+async function keepCopy(kind, files) {
+  mediaStatus(kind, "Saving…");
+  try {
+    const key = mediaId(kind, files);
+    await put("media", key, files);
+    if (chosen[kind] !== files) return;
+    current[kind] = key;
+    await put("selection", kind, key);
+  } finally {
+    mediaStatus(kind);
   }
 }
 for (const b of document.querySelectorAll("[data-picker]"))
   b.onclick = () => library(b.dataset.picker);
-$("open-file").onclick = () => $(picker).click();
+$("open-file").onclick = () => {
+  $(picker).value = "";
+  $(picker).click();
+};
 for (const kind of ["disc", "rom"]) {
   const input = $(kind),
     zone = $(kind + "-drop");
   input.onchange = () => {
     const files = [...input.files];
     if (files.length)
-      choose(kind, files, null, $("library").open && $("remember").checked);
+      choose(
+        kind,
+        files,
+        null,
+        $("library").open && picker === kind && $("remember").checked,
+      );
   };
-  $("open-file").addEventListener("pointerdown", () => {
-    if (picker === kind) input.value = "";
-  });
   $(kind + "-clear").onclick = () => {
     input.value = "";
     choose(kind, []);

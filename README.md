@@ -23,9 +23,13 @@ Open **More** to switch between a fixed joystick, a floating joystick and a D-pa
 | X, Y, Z | A, S, D |
 | L, R | Q, W |
 
+## Check playback
+
+Open **More** during play to see the renderer, GPU composition share, frame submissions and audio underruns. Auto uses WebGPU when available and checks it against the software renderer. To compare rendering paths, choose **Software** under **Renderer on next start** and press **Reset**. Reset restarts playback.
+
 ## Your files and saves
 
-The player reads your files on your device. Disc images, BIOS files and generated game code stay in the browser. You can opt in to keeping local copies of your media.
+The player reads your files on your device. Disc images, BIOS files and generated game code stay in the browser. You can opt in to keeping local copies of your media. Use **Change** to save the current selection or search your copies by file name. **Clear** unloads a selection. **Remove** deletes the browser copy and leaves your original files intact.
 
 Use **Advanced → Export** to back up internal RAM before clearing browser data. **Save state** offers 16 slots per disc and BIOS configuration. Select **New state → Save** to capture a local preview and record your input and initial backup RAM. Loading a slot replays the session from boot, so longer sessions take longer to restore.
 

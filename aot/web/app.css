@@ -761,3 +761,34 @@ body:has(.expanded) {
   height: auto;
   border-radius: 4px;
 }
+.media-status,
+#copies button span {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+#copies li button:first-child {
+  gap: 3px;
+}
+#filter-copies {
+  display: block;
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+}
+#performance {
+  display: grid;
+  gap: 2px;
+  padding: 12px;
+  border-radius: 8px;
+  color: var(--blue);
+  background: #eef3ff;
+  margin: 10px 0 14px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+#performance span {
+  font-size: 13px;
+  color: var(--muted);
+}

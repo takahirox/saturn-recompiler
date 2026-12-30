@@ -150,6 +150,7 @@
           <section id="disc-drop">
             <h2>Disc</h2>
             <p id="disc-name">No disc selected.</p>
+            <p id="disc-state" class="media-status" role="status"></p>
             <div class="actions">
               <button data-picker="disc">Insert</button
               ><button id="disc-clear" disabled>Clear</button>
@@ -165,6 +166,7 @@
           <section id="rom-drop">
             <h2>BIOS</h2>
             <p id="rom-name">No BIOS selected.</p>
+            <p id="rom-state" class="media-status" role="status"></p>
             <div class="actions">
               <button data-picker="rom">Insert</button
               ><button id="rom-clear" disabled>Clear</button>
@@ -235,6 +237,13 @@
           buttons to switch buttons. Slide into a gap to release. Turn off slide
           input to hold the first button until you lift your finger.
         </p>
+        <h3>Playback</h3>
+        <p>
+          More shows the active renderer, fields per second, frames submitted
+          and audio underruns. If audio is suspended, select Enable audio. Auto
+          checks WebGPU at startup and uses software where needed. To compare
+          rendering, change the renderer and select Reset.
+        </p>
         <h3>Local data</h3>
         <p>
           Disc and BIOS files stay on your device. Optional library copies use
@@ -264,7 +273,22 @@
             >Keep a local copy in this browser for this site</span
           ></label
         >
+        <button id="keep-current" hidden>Save current selection</button>
+        <h3>Browser copies</h3>
+        <p id="library-size"></p>
+        <input
+          type="search"
+          hidden
+          id="filter-copies"
+          placeholder="Filter by file name"
+          aria-label="Filter by file name"
+        />
         <ul id="copies"></ul>
+        <p id="empty-copies" hidden>No matching files.</p>
+        <p>
+          Removing a copy leaves the original files and console saves intact.
+          Browser storage can be cleared. Keep your originals.
+        </p>
         <p id="library-note" role="status"></p>
       </dialog>
       <dialog id="settings">
@@ -272,7 +296,20 @@
           <h2>Player settings</h2>
           <button>Close</button>
         </form>
+        <div id="performance" hidden>
+          <strong id="video-mode"></strong>
+          <span id="video-rate"></span>
+          <span id="audio-rate"></span>
+        </div>
         <div id="compact-actions"></div>
+        <label
+          >Renderer on next start
+          <select id="renderer">
+            <option value="auto">Auto (WebGPU)</option>
+            <option value="software">Software</option>
+          </select>
+        </label>
+        <p id="renderer-note"></p>
         <h3>Controller</h3>
         <label
           ><span>Touch controls</span
