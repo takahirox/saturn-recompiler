@@ -1,0 +1,58 @@
+# Development guide
+
+To use the player, [launch the hosted Web demo](https://takahirox.github.io/saturn-recompiler/). The steps below are for developing and testing changes.
+
+## Build from source
+
+Use a POSIX shell, a current stable Rust toolchain managed by rustup, Python 3 and Node.js 24 or newer. Run these commands from the repository root.
+
+```sh
+rustup target add --toolchain stable wasm32-unknown-unknown
+sh aot/build.sh
+```
+
+The build writes the player to `dist/aot/`. The Rust toolchain and Cargo dependencies need network access on first installation. Subsequent builds can use the local Cargo cache.
+
+For a local development preview, run `python3 aot/serve.py` and open the loopback URL it prints. To change the port, set the `PORT` environment variable. The server sets the cross-origin isolation headers required by shared memory. Opening the HTML as a file does not enable those headers.
+
+## Run the tests
+
+```sh
+sh aot/test.sh
+sh aot/cargo.sh fmt -- --check
+sh aot/cargo.sh clippy --locked --all-targets -- -D warnings
+sh aot/cargo.sh clippy --locked --target wasm32-unknown-unknown --lib -- -D warnings
+```
+
+The test script runs Rust unit tests, builds the player and generates small test discs from original programs. It checks code generation on the host and in WebAssembly, dual CPU execution, DMA, video output, audio, controller packets, CUE layouts and the stop condition for changed code. It requires no external disc images or BIOS.
+
+For browser tests, install Google Chrome and run the following after the test script.
+
+```sh
+npm install --no-save --no-package-lock --ignore-scripts playwright@1.58.2
+node aot/tests/browser.mjs
+node aot/tests/pages.mjs
+```
+
+The first test checks backup RAM, cache reuse and execution errors in an isolated browser context. The second serves the player under a project path without custom headers. It checks service worker isolation, replay, controls, offline startup and the mobile layout. Both use generated test inputs. To verify a deployment, run `PAGES=live node aot/tests/pages.mjs`.
+
+## How it works
+
+- **Disc access.** The browser passes selected files to a dedicated worker. It reads ranges on demand. The Rust library accepts a seekable media source through `StaticImage::analyze`. The caller can obtain a cache key and explicitly request the generated module.
+- **Compilation.** Rust emits WebAssembly functions for SH-2, Motorola 68000, SCU DSP and SCSP DSP code. A bounded boot inspection runs already compiled code without controller input to discover additional code loaded into RAM. Each pass discards its temporary machine state and builds an updated module before playback.
+- **Execution.** The runtime checks code against registered blocks and dispatches through the WebAssembly function table. An unknown SH-2 block stops execution. A sound CPU fault can leave the picture running without sound. The player implements device behavior and timing in software.
+- **Video and audio.** The execution worker publishes video data through a shared buffer. A rendering worker draws to OffscreenCanvas. An AudioWorklet consumes stereo samples from a separate queue. The display filters affect presentation only.
+- **Storage.** IndexedDB holds generated modules, internal backup RAM, replay slots and optional media copies in separate stores. Clearing the compilation cache preserves saves. Storage belongs to the browser origin, so the hosted site and a development server have separate data.
+- **Replay.** A slot contains the initial backup RAM, controller transitions and the target field. The player runs forward without presenting intermediate frames and checks the CPU program counters and disc position. Restored sessions disable backup RAM autosave. Keep backups of important saves.
+
+## Packaging and deployment
+
+Run `python3 aot/package.py` after building to create the source and Web archives and their checksums under `dist/`. To run an extracted Web archive on a development machine, use `python3 serve.py` from that directory.
+
+GitHub Actions tests pushes to `main` and pull requests. A successful build on `main` deploys only the player files listed in `aot/site_assets.py`. The build generates integrity hashes for the service worker, which caches the player and applies isolation headers within its own scope. It never adds user-selected media to that cache.
+
+For a self-hosted installation, serve the generated directory over HTTPS. The page requires shared memory, Web Workers, WebAssembly and OffscreenCanvas. A server can set `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` directly.
+
+## Implementation limits
+
+The boot loader, bus contention, caches, display timing and audio effects are approximations. Arbitrary self-modifying code, standalone BIOS boot, live disc swapping and expansion cartridges are unsupported. The current presentation layer targets browsers.

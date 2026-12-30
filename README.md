@@ -1,0 +1,34 @@
+# saturn-recompiler
+
+[**Launch the Web demo**](https://takahirox.github.io/saturn-recompiler/)
+
+An experimental Sega Saturn static recompiler written in Rust. It translates code from your disc into WebAssembly and runs it in your browser.
+
+## Play
+
+1. Open the [Web demo](https://takahirox.github.io/saturn-recompiler/) in a new tab. The page may reload once to enable shared memory.
+2. Choose **Insert Disc** and select a CHD, ISO or data-track BIN. For a multi-track image, select the CUE sheet and all its BIN files together.
+3. Choose **Select BIOS** and open your own uncompressed 512 KiB Japanese Saturn BIOS. The included development tests can run without a BIOS.
+4. Press **Play**. The first launch analyzes the disc and compiles the code. Later launches can reuse the browser’s cached WebAssembly.
+
+Use a gamepad, touch controls or the keyboard. Open **More** to configure the touch controls or enable a second controller.
+
+| Saturn control | Keyboard |
+| --- | --- |
+| D-pad | Arrow keys |
+| Start | Enter |
+| A, B, C | Z, X, C |
+| X, Y, Z | A, S, D |
+| L, R | Q, W |
+
+## Your files and saves
+
+The player reads your files on your device. Disc images, BIOS files and generated game code stay in the browser. You can opt in to keeping local copies of your media.
+
+Use **Advanced → Export** to back up internal RAM before clearing browser data. **Save state** records input and the initial backup RAM. Loading a slot replays the session from boot, so longer sessions take longer to restore.
+
+## Development
+
+The Rust compiler generates WebAssembly for the SH-2 CPUs, sound CPU and DSPs. Separate workers handle execution and rendering. The player stops if an SH-2 reaches code it has not compiled.
+
+[Build, test and architecture guide](aot/README.md) · [Third-party notices](THIRD-PARTY.txt)

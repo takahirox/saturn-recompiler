@@ -1,0 +1,706 @@
+import { setupControls } from "./controls.mjs";
+import {
+  get,
+  put,
+  remove,
+  list,
+  mediaId,
+  packRam,
+  unpackRam,
+  blankRam,
+} from "./storage.mjs";
+import { PcmQueue, backupStore, media } from "./engine.mjs";
+const faults = {
+  1: "Odd instruction address",
+  2: "No compiled block matches the target address",
+  3: "Unsupported instruction or delay slot",
+  7: "SH-2 DMA transfer limit exceeded",
+  8: "SCU DMA transfer limit exceeded",
+  9: "Could not read the disc sector",
+};
+const $ = (id) => document.getElementById(id);
+const chosen = { disc: [], rom: [] };
+let ready = false,
+  session = "",
+  gain,
+  saveSlot,
+  revision = 0;
+let worker,
+  ctx,
+  output,
+  queue,
+  cursor = 0,
+  pad = 0,
+  paused = false,
+  muted = false;
+const hex = (x) => x.toString(16).padStart(8, "0");
+const controls = (reset = false) =>
+  worker?.postMessage({
+    control: true,
+    reset: reset === true,
+    pad,
+    paused,
+    muted,
+    progressive: $("progressive").checked,
+  });
+function play(pcm) {
+  if (!ctx || muted || paused || !pcm.length) return;
+  const buffer = ctx.createBuffer(2, pcm.length / 2, 44100);
+  for (let c = 0; c < 2; c++) {
+    const v = buffer.getChannelData(c);
+    for (let i = 0; i < v.length; i++) v[i] = pcm[2 * i + c] / 32768;
+  }
+  if (cursor > ctx.currentTime + 0.22) return;
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.connect(gain);
+  if (cursor < ctx.currentTime) cursor = ctx.currentTime + 0.045;
+  source.start(cursor);
+  cursor += buffer.duration;
+}
+$("launch").onclick = () => launch();
+$("restart").onclick = () => launch();
+async function launch(replay) {
+  const file = chosen.disc,
+    bios = chosen.rom[0];
+  if (!file.length) {
+    $("status").textContent = "Select a disc first.";
+    return;
+  }
+  if (
+    !crossOriginIsolated ||
+    !HTMLCanvasElement.prototype.transferControlToOffscreen
+  ) {
+    $("status").textContent =
+      "This browser requires shared memory and OffscreenCanvas support.";
+    return;
+  }
+  const run = ++revision;
+  const audio = new AudioContext();
+  audio.resume().catch(() => {});
+  await stop();
+  if (run !== revision) {
+    audio.close();
+    return;
+  }
+  ctx = audio;
+  gain = ctx.createGain();
+  gain.connect(audio.destination);
+  updateVolume();
+  cursor = 0;
+  worker?.terminate();
+  worker = null;
+  const surface = document.createElement("canvas");
+  surface.tabIndex = 0;
+  surface.setAttribute("aria-label", "Saturn");
+  document.querySelector("canvas").replaceWith(surface);
+  const canvas = surface.transferControlToOffscreen();
+
+  $("empty").hidden = true;
+  $("cache").textContent = $("stats").textContent = $("fps").textContent = "";
+  $("status").textContent = "Starting…";
+  paused = false;
+  pad = 0;
+  $("launch").hidden = true;
+  $("pause").hidden = false;
+  $("pause").disabled = false;
+  $("pause").textContent = "Pause";
+  $("restart").disabled = false;
+  surface.focus({ preventScroll: true });
+  try {
+    await audio.audioWorklet.addModule("./engine.mjs");
+    if (audio !== ctx) return;
+    const pcm = new PcmQueue();
+    const node = new AudioWorkletNode(audio, "orbit-output", {
+      numberOfInputs: 0,
+      numberOfOutputs: 1,
+      outputChannelCount: [2],
+      processorOptions: { memory: pcm.memory },
+    });
+    node.connect(gain);
+    node.onprocessorerror = () => {
+      if (ctx === audio) $("status").textContent = "Audio processing stopped.";
+    };
+    output = node;
+    queue = pcm;
+    if (muted || paused) queue.enable(false);
+  } catch (e) {
+    if (ctx !== audio) return;
+    console.warn("AudioWorklet unavailable, using scheduled audio.", e.message);
+  }
+  worker = new Worker("./worker.mjs", { type: "module" });
+  worker.onerror = (e) => {
+    failure(e.message);
+  };
+  worker.onmessage = ({ data: d }) => {
+    if (run !== revision) return;
+    if (d.error) failure(d.error);
+    if (d.progress) $("status").textContent = d.progress;
+    if (d.checkpoint) saveReplay(d.checkpoint);
+    if (d.save) $("saving").textContent = d.save;
+    if (d.info) {
+      const i = d.info;
+      session = JSON.stringify([
+        "v1",
+        i.program,
+        file.map((f) => [f.name, f.size]),
+        bios?.name,
+      ]);
+      ready = true;
+      $("states").disabled = false;
+      $("cache").textContent = [
+        i.hit
+          ? "Reused cached Wasm"
+          : i.saved
+            ? "Compiled and cached"
+            : "Compiled without caching",
+        (i.bytes / 1048576).toFixed(2) + " MiB",
+        Math.round(i.ms) + " ms",
+        i.blocks.toLocaleString("en-US") + " blocks",
+        i.passes ? "Additional passes " + i.passes : "",
+        i.tracks ? "Tracks " + i.tracks : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    }
+    if (d.pcm) play(d.pcm);
+    if (d.state) {
+      const s = d.state;
+
+      const playback = queue?.stats();
+      const meter = $("stats");
+      meter.dataset.timing = JSON.stringify([
+        s.f,
+        s.drawn,
+        s.fps,
+        s.rate,
+        s.slotStarts,
+        s.directPeak,
+      ]);
+      meter.dataset.audio = JSON.stringify(
+        playback ? { ...playback, context: audio.state } : null,
+      );
+      $("fps").textContent = s.fps + " fps";
+      $("stats").textContent = [
+        "Field   " + s.f + "  /  CD " + s.cd,
+        "Rate " +
+          s.rate +
+          " fields/s" +
+          (s.progressive ? " / deinterlaced" : ""),
+        playback
+          ? "Audio " +
+            playback.queued +
+            " ms / underruns " +
+            playback.underruns +
+            " (" +
+            playback.starvedMs +
+            " ms) / overruns " +
+            playback.overruns
+          : "Scheduled audio",
+        "Master  " + hex(s.master),
+        "Slave   " + hex(s.slave),
+        "68000   " +
+          hex(s.soundpc) +
+          "  /  PCM peak " +
+          s.samples +
+          (s.cdAudio ? " · CD-DA peak " + s.cdPeak : ""),
+        "SCSP starts " + s.slotStarts + " / dry peak " + s.directPeak,
+        ...(s.effects || s.fxMissing
+          ? ["SCSP DSP " + s.effects + (s.fxMissing ? " / uncompiled" : "")]
+          : []),
+        ...(s.dsp || s.dspUnknown
+          ? ["SCU DSP " + s.dsp + (s.dspUnknown ? " / uncompiled" : "")]
+          : []),
+      ].join("\n");
+      if (s.err) failure("");
+      $("step").disabled = !paused || !!s.err;
+      $("status").textContent = s.err
+        ? [
+            "Stopped " + s.err,
+            faults[s.err] || "Execution fault",
+            (s.active === 1 ? "Slave" : "Master") +
+              " PC " +
+              hex(s.active === 1 ? s.slave : s.master),
+          ].join(" · ")
+        : s.sound
+          ? "Audio CPU stopped · " +
+            (s.sound === 1
+              ? "Compiled code mismatch"
+              : "Unsupported instruction")
+          : "Running locally · static Wasm";
+    }
+  };
+  $("saving").textContent = $("persist").checked ? "" : "Autosave disabled.";
+  worker.postMessage(
+    {
+      file,
+      bios,
+      canvas,
+      audioMemory: queue?.memory,
+      mode: 1,
+      persist: $("persist").checked && !replay,
+      replay,
+      second: $("second").checked,
+    },
+    [canvas],
+  );
+  controls();
+}
+function failure(message) {
+  ready = false;
+  $("states").disabled = $("pause").disabled = $("step").disabled = true;
+  $("launch").hidden = false;
+  $("launch").disabled = !chosen.disc.length;
+  $("pause").hidden = true;
+  if (message) $("status").textContent = message;
+}
+const resetKeys = setupControls(
+  (bits, reset) => {
+    pad = bits;
+    controls(reset);
+  },
+  () => !!worker && !paused && !document.querySelector("dialog[open]"),
+);
+async function stop() {
+  const old = worker;
+  resetKeys();
+  if (old && ready)
+    await new Promise((resolve) => {
+      old.addEventListener("message", function done({ data }) {
+        if (data.finished) {
+          old.removeEventListener("message", done);
+          resolve();
+        }
+      });
+      old.postMessage({ finish: true });
+      old.addEventListener("error", resolve, { once: true });
+    });
+  old?.terminate();
+  if (worker !== old) return;
+  worker = null;
+  ready = false;
+  output?.disconnect();
+  output = null;
+  queue = null;
+  ctx?.close();
+  ctx = null;
+  gain = null;
+  $("launch").hidden = false;
+  $("pause").hidden = true;
+  $("pause").disabled =
+    $("states").disabled =
+    $("step").disabled =
+    $("restart").disabled =
+      true;
+  $("empty").hidden = false;
+  const screen = document.querySelector("canvas");
+  const blank = document.createElement("canvas");
+  blank.tabIndex = 0;
+  blank.setAttribute("aria-label", "Saturn");
+  screen.replaceWith(blank);
+  $("stats").textContent = $("fps").textContent = "";
+}
+function updateVolume() {
+  const level = +$("volume").value;
+  $("level").textContent = level + "%";
+  $("mute").setAttribute("aria-pressed", String(muted));
+  if (gain)
+    gain.gain.setTargetAtTime(muted ? 0 : level / 100, ctx.currentTime, 0.008);
+}
+$("volume").oninput = () => {
+  if (muted) $("mute").click();
+  updateVolume();
+};
+$("mute").onclick = () => {
+  muted = !muted;
+  queue?.enable(!muted && !paused);
+  updateVolume();
+  if (!muted) ctx?.resume();
+  controls();
+};
+function pause(value) {
+  if (!worker || paused === value) return;
+  paused = value;
+  resetKeys();
+  queue?.enable(!paused && !muted);
+  $("pause").textContent = paused ? "Resume" : "Pause";
+  $("step").disabled = !ready || !paused;
+  if (!paused) {
+    ctx?.resume();
+    document.querySelector("canvas").focus({ preventScroll: true });
+  }
+}
+$("pause").onclick = () => pause(!paused);
+$("step").onclick = () => worker?.postMessage({ step: true });
+let background = false;
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    background = $("autoPause").checked && !paused && !!worker;
+    if (background) pause(true);
+  } else if (background) {
+    background = false;
+    pause(false);
+  }
+});
+function openPanel(id) {
+  pause(true);
+  $(id).showModal();
+}
+$("help").onclick = () => openPanel("manual");
+$("more").onclick = () => openPanel("settings");
+$("enable-audio").onclick = () => {
+  ctx?.resume();
+  $("settings").close();
+};
+for (const [b, target] of [
+  ["advanced", "storage"],
+  ["debug", "diagnostics"],
+]) {
+  $(b).onclick = () => {
+    const open = $(target).hidden;
+    if (open) pause(true);
+    $(target).hidden = !open;
+    $(b).setAttribute("aria-expanded", String(open));
+  };
+}
+$("fullscreen").onclick = async () => {
+  const player = $("player");
+  if (document.fullscreenElement) return document.exitFullscreen();
+  if (player.classList.contains("expanded"))
+    return player.classList.remove("expanded");
+  try {
+    await player.requestFullscreen();
+  } catch {
+    player.classList.add("expanded");
+  }
+};
+addEventListener("keydown", (e) => {
+  if (e.key === "Escape") $("player").classList.remove("expanded");
+});
+for (const [id, apply] of [
+  ["display-filter", (v) => ($("screen").dataset.filter = v)],
+  ["touch", (v) => ($("player").dataset.touch = v)],
+  ["progressive", () => controls()],
+  ["autoPause", () => {}],
+  ["persist", () => {}],
+  ["second", () => {}],
+  ["volume", updateVolume],
+]) {
+  const el = $(id),
+    key = "orbit-ui:" + id,
+    check = el.type === "checkbox";
+  try {
+    const v = localStorage.getItem(key);
+    if (v !== null) {
+      if (check) el.checked = v === "true";
+      else el.value = v;
+    }
+  } catch {}
+  const update = () => apply(check ? el.checked : el.value);
+  update();
+  el.onchange = () => {
+    try {
+      localStorage.setItem(key, check ? el.checked : el.value);
+    } catch {}
+    update();
+  };
+}
+$("clear").onclick = () => {
+  const r = indexedDB.deleteDatabase("orbit-static");
+  r.onsuccess = () => ($("cache").textContent = "Cache cleared.");
+  r.onerror = r.onblocked = () =>
+    ($("cache").textContent = "Close other tabs and retry.");
+};
+let picker;
+const current = { disc: null, rom: null },
+  changed = new Set();
+function showMedia(kind, files, key) {
+  chosen[kind] = files;
+  current[kind] = key;
+  $(kind + "-name").textContent =
+    files.map((f) => f.name).join(" · ") ||
+    (kind === "disc" ? "No disc selected." : "No BIOS selected.");
+  $(kind + "-clear").disabled = !files.length;
+  const b = document.querySelector("aside [data-picker=" + kind + "]");
+  b.textContent = files.length ? "Change" : "Insert";
+  $("launch").disabled = !chosen.disc.length;
+  const btn = document.querySelector("#empty [data-picker=disc]");
+  btn.hidden = !!chosen.disc.length;
+  document.querySelector("#empty [data-picker=rom]").hidden =
+    !!chosen.rom.length;
+  if (!chosen.disc.length) $("status").textContent = "";
+  if (chosen.disc.length && !worker)
+    $("status").textContent = "Press Play to compile locally.";
+}
+async function choose(kind, files, key = null, save = false) {
+  changed.add(kind);
+  try {
+    if (files.length) {
+      if (kind === "rom" && (files.length !== 1 || files[0].size !== 524288))
+        throw Error("Select a 512 KiB BIOS.");
+      if (kind === "disc") {
+        if (
+          files.some((f) => !f.size || !/[.](iso|chd|bin|cue)$/i.test(f.name))
+        )
+          throw Error("CHD / ISO / BIN / CUE + BIN");
+        await media(files);
+      }
+    }
+  } catch (e) {
+    $("status").textContent = $("library-note").textContent = e.message;
+    return;
+  }
+  if (worker || ctx) {
+    ++revision;
+    await stop();
+  }
+  showMedia(kind, files, key);
+  $("library").close();
+  try {
+    if (save && files.length) {
+      key = mediaId(kind, files);
+      await put("media", key, files);
+      current[kind] = key;
+    }
+    if (key) await put("selection", kind, key);
+    else await remove("selection", kind);
+  } catch {
+    $("status").textContent = "Session only. Local copy could not be saved.";
+  }
+}
+async function library(kind) {
+  picker = kind;
+  $("copies").replaceChildren();
+  $("library-note").textContent = "";
+  $("library-title").textContent =
+    kind === "disc" ? "My discs" : "My BIOS files";
+  $("format").textContent =
+    kind === "disc" ? "CHD · ISO · BIN · CUE + BIN" : "Japanese BIOS · 512 KiB";
+  $("remember").checked = false;
+  openPanel("library");
+  try {
+    const keys = await list(kind);
+    if (picker !== kind) return;
+    for (const key of keys) {
+      const li = document.createElement("li"),
+        pick = document.createElement("button"),
+        del = document.createElement("button");
+      pick.textContent = JSON.parse(key.slice(kind.length + 1))
+        .map(([name]) => name)
+        .join(" · ");
+      pick.setAttribute("aria-pressed", String(current[kind] === key));
+      pick.onclick = async () => {
+        const files = await get("media", key).catch(() => null);
+        if (files) await choose(kind, files, key);
+        else $("library-note").textContent = "Copy unavailable";
+      };
+      del.textContent = "Remove";
+      del.onclick = async () => {
+        if (!confirm("Remove this browser copy only?")) return;
+        try {
+          await remove("media", key);
+          if (current[kind] === key) await choose(kind, []);
+          li.remove();
+        } catch (e) {
+          $("library-note").textContent = e.message;
+        }
+      };
+      li.append(pick, del);
+      $("copies").append(li);
+    }
+  } catch {
+    $("library-note").textContent = "Local library unavailable.";
+  }
+}
+for (const b of document.querySelectorAll("[data-picker]"))
+  b.onclick = () => library(b.dataset.picker);
+$("open-file").onclick = () => $(picker).click();
+for (const kind of ["disc", "rom"]) {
+  const input = $(kind),
+    zone = $(kind + "-drop");
+  input.onchange = () => {
+    const files = [...input.files];
+    if (files.length)
+      choose(kind, files, null, $("library").open && $("remember").checked);
+  };
+  $("open-file").addEventListener("pointerdown", () => {
+    if (picker === kind) input.value = "";
+  });
+  $(kind + "-clear").onclick = () => {
+    input.value = "";
+    choose(kind, []);
+  };
+  zone.ondragover = (e) => {
+    e.preventDefault();
+    zone.classList.add("drag");
+  };
+  zone.ondragleave = () => zone.classList.remove("drag");
+  zone.ondrop = (e) => {
+    e.preventDefault();
+    zone.classList.remove("drag");
+    choose(kind, [...e.dataTransfer.files]);
+  };
+  (async () => {
+    const key = await get("selection", kind);
+    if (!key) return;
+    const files = await get("media", key);
+    if (files && !changed.has(kind) && !worker) showMedia(kind, files, key);
+  })().catch(() => {});
+}
+for (const event of ["dragover", "drop"])
+  addEventListener(event, (e) => e.preventDefault());
+
+async function manageRam(action) {
+  const notice = $("backup-notice");
+  try {
+    const db = await backupStore();
+    if (action === "export") {
+      const ram = (await db.load()) ?? blankRam();
+      const url = URL.createObjectURL(new Blob([packRam(ram)]));
+      const a = document.createElement("a");
+      a.download = "saturn-backup.bkr";
+      a.href = url;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      return;
+    }
+    const file = $("ram").files[0];
+    if (action === "import" && file?.size !== 32768) throw Error("32 KiB .bkr");
+    if (
+      !confirm(
+        "Stop playback and replace all internal saves? Export a copy first.",
+      )
+    )
+      return;
+    const ram =
+      action === "erase"
+        ? blankRam()
+        : unpackRam(new Uint8Array(await file.arrayBuffer()));
+    ++revision;
+    await stop();
+    await db.save(ram);
+    notice.textContent = "Memory updated. Press Play.";
+  } catch (e) {
+    notice.textContent = e.message;
+  }
+}
+$("export").onclick = () => manageRam("export");
+$("erase").onclick = () => manageRam("erase");
+$("import").onclick = () => $("ram").click();
+$("ram").onchange = () => manageRam("import");
+async function saveReplay(record) {
+  const key = saveSlot;
+  try {
+    await put("states", key, record);
+    $("slot-info").textContent = "Saved locally.";
+  } catch (e) {
+    $("slot-info").textContent = e.message;
+  } finally {
+    saveSlot = null;
+    await slots();
+  }
+}
+async function slots() {
+  const host = $("slot-list");
+  host.replaceChildren();
+  try {
+    for (let i = 1; i <= 3; i++) {
+      const key = session + "/" + i;
+      const item = await get("states", key);
+      const row = document.createElement("div"),
+        tag = document.createElement("span");
+      tag.textContent =
+        i +
+        " · " +
+        (item
+          ? new Date(item.date).toLocaleString("en-US") +
+            " · " +
+            Math.floor(item.frame / 60) +
+            "s"
+          : "Empty");
+      row.className = "slot";
+      row.append(tag);
+      function button(name, fn) {
+        const b = document.createElement("button");
+        b.textContent = name;
+        b.onclick = fn;
+        row.append(b);
+      }
+      button("Save", () => {
+        if (saveSlot || !ready || (item && !confirm("Replace this slot?")))
+          return;
+        saveSlot = key;
+        worker.postMessage({ checkpoint: true });
+      });
+      if (item) {
+        button("Load", () => {
+          if (!saveSlot) {
+            $("slots").close();
+            launch(item);
+          }
+        });
+        button("Delete", async () => {
+          if (!saveSlot && confirm("Delete this slot?")) {
+            await remove("states", key);
+            await slots();
+          }
+        });
+      }
+      host.append(row);
+    }
+  } catch (e) {
+    $("slot-info").textContent = e.message;
+  }
+}
+$("states").onclick = () => {
+  $("slot-info").textContent = "";
+  openPanel("slots");
+  slots();
+};
+async function isolation() {
+  const problem =
+    "Shared memory requires a top-level window and service workers. Reopen this page in a regular browser tab.";
+  if (
+    crossOriginIsolated &&
+    ["localhost", "127.0.0.1"].includes(location.hostname) &&
+    location.pathname.split("/").length === 2
+  ) {
+    $("offline").textContent = "Local server mode";
+    return;
+  }
+  const token = "orbit-init:" + new URL("./", location.href).pathname;
+  try {
+    if (!crossOriginIsolated) {
+      $("status").textContent = "Preparing shared memory…";
+      if (window.top !== window || sessionStorage.getItem(token))
+        throw Error(problem);
+    }
+    const reg = await navigator.serviceWorker.register("./isolate.js", {
+      scope: "./",
+      updateViaCache: "none",
+    });
+    if (!reg.active) {
+      const sw = reg.installing || reg.waiting;
+      if (sw)
+        await new Promise((ok, fail) => {
+          const check = () => {
+            if (sw.state === "activated") ok();
+            else if (sw.state === "redundant") fail(Error(problem));
+          };
+          sw.addEventListener("statechange", check);
+          check();
+        });
+    }
+    if (!crossOriginIsolated) {
+      sessionStorage.setItem(token, "1");
+      location.reload();
+      return;
+    }
+    sessionStorage.removeItem(token);
+    $("offline").textContent = "Player ready for offline use.";
+  } catch {
+    $("offline").textContent = "Offline cache unavailable.";
+    if (!crossOriginIsolated) $("status").textContent = problem;
+  }
+}
+isolation();

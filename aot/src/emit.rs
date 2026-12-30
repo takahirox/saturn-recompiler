@@ -1,0 +1,433 @@
+//! SH-2 -> Wasm. Every entry has its own statically generated straight-line
+//! suffix. No guest instruction words or opcode dispatcher in the runtime ABI.
+use std::borrow::Cow;
+use wasm_encoder::{Instruction::*, ValType::I32, *};
+pub const SR: u32 = 16;
+pub const GBR: u32 = 17;
+pub const VBR: u32 = 18;
+pub const HI: u32 = 19;
+pub const LO: u32 = 20;
+pub const PR: u32 = 21;
+pub const PC: u32 = 22;
+pub const ENTRY: u32 = 23;
+const BASE: u32 = 1;
+const DEST: u32 = 2;
+const X: u32 = 3;
+const Y: u32 = 4;
+const W: u32 = 5;
+const READ: u32 = 0;
+const WRITE: u32 = 1;
+const LINK: u32 = 2;
+const DIV: u32 = 3;
+const MAC: u32 = 4;
+const TRAP: u32 = 5;
+const RUN: u32 = 10;
+fn mem(r: u32) -> MemArg {
+    MemArg {
+        offset: 4 * r as u64,
+        align: 2,
+        memory_index: 0,
+    }
+}
+macro_rules! put {
+    ($f:ident,[$r:expr]) => {{
+        $f.instruction(&LocalGet(0)).instruction(&I32Load(mem($r)));
+    }};
+    ($f:ident,($e:expr)) => {{
+        $f.instruction(&I32Const($e as i32));
+    }};
+    ($f:ident,{$e:expr}) => {{
+        $f.instruction(&$e);
+    }};
+    ($f:ident,$i:ident) => {{
+        $f.instruction(&$i);
+    }};
+}
+macro_rules! w {($f:ident;$($a:tt)*)=>{{$(put!($f,$a);)*}}}
+macro_rules! set {($f:ident,$r:expr;$($a:tt)*)=>{w!($f;{LocalGet(0)} $($a)* {I32Store(mem($r))})}}
+macro_rules! flag {($f:ident;$($a:tt)*)=>{set!($f,SR;[SR] (-2) I32And $($a)* I32Or)}}
+fn branch(op: u16) -> bool {
+    matches!(op >> 12, 10 | 11)
+        || matches!(op >> 8, 0x89 | 0x8b | 0x8d | 0x8f | 0xc3)
+        || matches!(op & 0xf0ff, 0x0003 | 0x0023 | 0x400b | 0x402b)
+        || matches!(op, 0xb | 0x2b | 0x1b)
+}
+fn delayed(op: u16) -> bool {
+    branch(op) && !matches!(op >> 8, 0x89 | 0x8b | 0xc3) && op != 0x1b
+}
+pub fn span(words: &[u16]) -> (usize, usize) {
+    for (i, &op) in words.iter().take(16).enumerate() {
+        // End at every possible store so a code write takes effect before
+        // the next instruction, including an in-block modification.
+        let store = matches!((op>>12,op&15),(1,_)|(0,4..=6)|(2,0..=2|4..=6)|(4,2|3))
+            || matches!(op>>8,0x80|0x81|0xc0..=0xc2|0xcd..=0xcf)
+            || op & 0xf0ff == 0x401b;
+        if store {
+            return (i + 1, i + 1);
+        }
+        if branch(op) {
+            return (i + 1, i + 1 + delayed(op) as usize);
+        }
+    }
+    let n = words.len().min(16);
+    (n, n)
+}
+fn address(f: &mut Function, base: u32, extra: Option<u32>, disp: i32) {
+    w!(f;[base]);
+    if let Some(r) = extra {
+        w!(f;[r] I32Add)
+    }
+    if disp != 0 {
+        w!(f;(disp) I32Add)
+    }
+}
+fn alu(f: &mut Function, op: u16, delta: i32, slot: bool) -> bool {
+    let h = op >> 12;
+    let n = (op as u32 >> 8) & 15;
+    let m = (op as u32 >> 4) & 15;
+    let k = op & 15;
+    let b = op as u8 as i32;
+    let imm = b as i8 as i32;
+    let size = 1 << (k & 3);
+    macro_rules! load {($r:expr,$base:expr,$idx:expr,$d:expr,$sz:expr)=>{{
+ w!(f;{LocalGet(0)});address(f,$base,$idx,$d);w!(f;($sz) {Call(READ)} {I32Store(mem($r))})
+ }}}
+    macro_rules! store {($r:expr,$base:expr,$idx:expr,$d:expr,$sz:expr)=>{{
+ address(f,$base,$idx,$d);w!(f;[$r] ($sz) {Call(WRITE)})
+ }}}
+    macro_rules! pc4 {()=>{if slot {w!(f;{LocalGet(DEST)} (2) I32Add)}else{w!(f;{LocalGet(BASE)} (delta+4) I32Add)}}}
+    let sys = if op & 0xf == 2 || op & 0xf == 6 || op & 0xf == 10 {
+        HI + m.min(2)
+    } else {
+        SR + m.min(2)
+    };
+    match (h, k) {
+        (14, _) => set!(f,n;(imm)),
+        (7, _) => set!(f,n;[n] (imm) I32Add),
+        (9 | 13, _) => {
+            w!(f;{LocalGet(0)});
+            pc4!();
+            if h == 13 {
+                w!(f;(-4) I32And)
+            }
+            let z = if h == 13 { 4 } else { 2 };
+            w!(f;(b*z) I32Add (z) {Call(READ)} {I32Store(mem(n))})
+        }
+        (1, _) => store!(m, n, None, k as i32 * 4, 4),
+        (5, _) => load!(n, m, None, k as i32 * 4, 4),
+        (0, 4..=6) => store!(m, n, Some(0), 0, size),
+        (0, 12..=14) => load!(n, m, Some(0), 0, size),
+        (2, 0..=2) => store!(m, n, None, 0, size),
+        (2, 4..=6) => {
+            w!(f;[m] {LocalSet(X)});
+            set!(f,n;[n] (size) I32Sub);
+            w!(f;[n] {LocalGet(X)} (size) {Call(WRITE)})
+        }
+        (6, 0..=2 | 4..=6) => {
+            load!(n, m, None, 0, size);
+            if k >= 4 && n != m {
+                set!(f,m;[m] (size) I32Add)
+            }
+        }
+        (6, 3) => set!(f,n;[m]),
+        (6, 7) => set!(f,n;[m] (-1) I32Xor),
+        (6, 8) => {
+            set!(f,n;[m] (-65536) I32And [m] (255) I32And (8) I32Shl I32Or [m] (8) I32ShrU (255) I32And I32Or)
+        }
+        (6, 9) => set!(f,n;[m] (16) I32Rotl),
+        (6, 10) => {
+            w!(f;[m] [SR] (1) I32And I32Or {LocalSet(X)});
+            set!(f,n;(0) [m] I32Sub [SR] (1) I32And I32Sub);
+            flag!(f;{LocalGet(X)} I32Eqz I32Eqz)
+        }
+        (6, 11) => set!(f,n;(0) [m] I32Sub),
+        (6, 12 | 13) => set!(f,n;[m] (if k==12{255}else{65535}) I32And),
+        (6, 14) => set!(f,n;[m] I32Extend8S),
+        (6, 15) => set!(f,n;[m] I32Extend16S),
+        (2, 7) => {
+            set!(f,SR;[SR] (-770) I32And [n] (31) I32ShrU (8) I32Shl I32Or [m] (31) I32ShrU (9) I32Shl I32Or [m] [n] I32Xor (31) I32ShrU I32Or)
+        }
+        (2, 8) => flag!(f;[n] [m] I32And I32Eqz),
+        (2, 9..=11) => set!(f,n;[n] [m] {match k{9=>I32And,10=>I32Xor,_=>I32Or}}),
+        (2, 12) => {
+            w!(f;[m] [n] I32Xor {LocalSet(X)});
+            flag!(f;{LocalGet(X)} (0x1010101) I32Sub {LocalGet(X)} (-1) I32Xor I32And (0x80808080u32) I32And I32Eqz I32Eqz)
+        }
+        (2, 13) => set!(f,n;[n] (16) I32ShrU [m] (16) I32Shl I32Or),
+        (2, 14) => set!(f,LO;[n] (65535) I32And [m] (65535) I32And I32Mul),
+        (2, 15) => set!(f,LO;[n] I32Extend16S [m] I32Extend16S I32Mul),
+        (0, 7) => set!(f,LO;[n] [m] I32Mul),
+        (3, 0 | 2 | 3 | 6 | 7) => {
+            flag!(f;[n] [m] {match k{0=>I32Eq,2=>I32GeU,3=>I32GeS,6=>I32GtU,_=>I32GtS}})
+        }
+        (3, 4) => w!(f;{LocalGet(0)} (n) [m] {Call(DIV)}),
+        (3, 5 | 13) => {
+            let ext = if k == 5 { I64ExtendI32U } else { I64ExtendI32S };
+            w!(f;[n] {ext.clone()} [m] {ext} I64Mul {LocalSet(W)});
+            set!(f,LO;{LocalGet(W)} I32WrapI64);
+            set!(f,HI;{LocalGet(W)} {I64Const(32)} I64ShrU I32WrapI64)
+        }
+        (3, 8 | 12) => set!(f,n;[n] [m] {if k==8{I32Sub}else{I32Add}}),
+        (3, 10 | 14) => {
+            let ins = if k == 10 { I64Sub } else { I64Add };
+            w!(f;[n] I64ExtendI32U [m] I64ExtendI32U {ins.clone()} [SR] (1) I32And I64ExtendI32U {ins} {LocalSet(W)});
+            set!(f,n;{LocalGet(W)} I32WrapI64);
+            flag!(f;{LocalGet(W)} {I64Const(32)} I64ShrU I32WrapI64 (1) I32And)
+        }
+        (3, 11 | 15) => {
+            w!(f;[n] {LocalSet(X)} [m] {LocalSet(Y)});
+            set!(f,n;[n] [m] {if k==11{I32Sub}else{I32Add}});
+            flag!(f;{LocalGet(X)} {LocalGet(Y)} I32Xor (if k==11{0}else{-1}) I32Xor {LocalGet(X)} [n] I32Xor I32And (31) I32ShrU)
+        }
+        (8, _) => match n {
+            0 | 1 => store!(0, m, None, (k as i32) << n, 1 << n),
+            4 | 5 => load!(0, m, None, (k as i32) << (n & 1), 1 << (n & 1)),
+            8 => flag!(f;[0] (imm) I32Eq),
+            _ => return false,
+        },
+        (12, _) => match n {
+            0..=2 => store!(0, GBR, None, b << n, 1 << n),
+            4..=6 => load!(0, GBR, None, b << (n & 3), 1 << (n & 3)),
+            7 => {
+                w!(f;{LocalGet(0)});
+                pc4!();
+                w!(f;(-4) I32And (b*4) I32Add {I32Store(mem(0))})
+            }
+            8 => flag!(f;[0] (b) I32And I32Eqz),
+            9..=11 => set!(f,0;[0] (b) {match n{9=>I32And,10=>I32Xor,_=>I32Or}}),
+            12..=15 => {
+                w!(f;[GBR] [0] I32Add {LocalTee(X)} (1) {Call(READ)} {LocalSet(Y)});
+                if n == 12 {
+                    flag!(f;{LocalGet(Y)} (b) I32And I32Eqz)
+                } else {
+                    w!(f;{LocalGet(X)} {LocalGet(Y)} (b) {match n{13=>I32And,14=>I32Xor,_=>I32Or}} (1) {Call(WRITE)})
+                }
+            }
+            _ => return false,
+        },
+        (0 | 4, 15) => w!(f;{LocalGet(0)} (m) (n) (if h==0{4}else{2}) {Call(MAC)}),
+        (0, 2 | 10) if m <= 2 => set!(f,n;[if k==2{SR+m}else{HI+m}]),
+        (4, 2 | 3) if m <= 2 => {
+            set!(f,n;[n] (4) I32Sub);
+            store!(sys, n, None, 0, 4)
+        }
+        (4, 6 | 7 | 10 | 14) if m <= 2 => {
+            w!(f;{LocalGet(0)} [n]);
+            if k == 6 || k == 7 {
+                w!(f;(4) {Call(READ)})
+            }
+            if sys == SR {
+                w!(f;(0x3f3) I32And)
+            }
+            w!(f;{I32Store(mem(sys))});
+            if k == 6 || k == 7 {
+                set!(f,n;[n] (4) I32Add)
+            }
+        }
+        (4, _) => match b {
+            0 | 32 | 1 | 33 | 4 | 5 | 36 | 37 => {
+                let left = b & 1 == 0;
+                w!(f;[n] {LocalSet(X)});
+                match b {
+                    36 => set!(f,n;[n] (1) I32Shl [SR] (1) I32And I32Or),
+                    37 => set!(f,n;[n] (1) I32ShrU [SR] (31) I32Shl I32Or),
+                    _ => {
+                        set!(f,n;[n] (1) {match b{1=>I32ShrU,33=>I32ShrS,4=>I32Rotl,5=>I32Rotr,_=>I32Shl}})
+                    }
+                }
+                if left {
+                    flag!(f;{LocalGet(X)} (31) I32ShrU)
+                } else {
+                    flag!(f;{LocalGet(X)} (1) I32And)
+                }
+            }
+            8 | 9 | 24 | 25 | 40 | 41 => {
+                set!(f,n;[n] (2<<(m*2- (m>>1))) {if k==8{I32Shl}else{I32ShrU}})
+            }
+            16 => {
+                set!(f,n;[n] (1) I32Sub);
+                flag!(f;[n] I32Eqz)
+            }
+            17 => flag!(f;[n] (0) I32GeS),
+            21 => flag!(f;[n] (0) I32GtS),
+            27 => {
+                w!(f;[n] (1) {Call(READ)} {LocalSet(X)});
+                flag!(f;{LocalGet(X)} I32Eqz);
+                w!(f;[n] {LocalGet(X)} (128) I32Or (1) {Call(WRITE)})
+            }
+            _ => return false,
+        },
+        (0, _) => match op {
+            8 => set!(f,SR;[SR] (-2) I32And),
+            24 => set!(f,SR;[SR] (1) I32Or),
+            25 => set!(f,SR;[SR] (-770) I32And),
+            9 => {}
+            40 => {
+                set!(f,LO;(0));
+                set!(f,HI;(0))
+            }
+            _ if b == 41 => set!(f,n;[SR] (1) I32And),
+            _ => return false,
+        },
+        _ => return false,
+    }
+    true
+}
+fn transfer(f: &mut Function, op: u16, d: i32) {
+    let n = ((op >> 8) & 15) as u32;
+    if op >> 12 == 11 || matches!(op & 0xf0ff, 0x0003 | 0x400b) {
+        set!(f,PR;{LocalGet(BASE)} (d+4) I32Add)
+    }
+    match op >> 12 {
+        10 | 11 => w!(f;{LocalGet(BASE)} (d+4+(((op<<4)as i16>>3) as i32)) I32Add),
+        8 => {
+            w!(f;{LocalGet(BASE)} (d+4+2*op as i8 as i32) I32Add {LocalGet(BASE)} (d+if delayed(op){4}else{2}) I32Add [SR] (1) I32And (n>>1&1) I32Xor Select)
+        }
+        4 => w!(f;[n]),
+        _ => match op {
+            11 => w!(f;[PR]),
+            43 => {
+                w!(f;[15] (4) {Call(READ)});
+                set!(f,SR;[15] (4) I32Add (4) {Call(READ)} (0x3f3) I32And);
+                set!(f,15;[15] (8) I32Add)
+            }
+            27 => w!(f;{LocalGet(0)} {LocalGet(BASE)} (d+2) I32Add (256) {Call(TRAP)}),
+            _ if op >> 8 == 0xc3 => {
+                w!(f;{LocalGet(0)} {LocalGet(BASE)} (d+2) I32Add (op&255) {Call(TRAP)})
+            }
+            _ => w!(f;{LocalGet(BASE)} (d+4) I32Add [n] I32Add),
+        },
+    }
+    w!(f;{LocalSet(DEST)})
+}
+fn body(words: &[u16], n: usize) -> Function {
+    let mut f = Function::new([(4, I32), (1, ValType::I64)]);
+    w!(f;[PC] [ENTRY] (1) I32Shl I32Sub {LocalSet(BASE)});
+    if n > 1 {
+        for _ in 0..n {
+            w!(f;{Block(BlockType::Empty)})
+        }
+        w!(f;[ENTRY] {BrTable(Cow::Owned((0..n as u32).collect()),0)})
+    }
+    for (i, &op) in words[..n].iter().enumerate() {
+        if n > 1 {
+            w!(f;End)
+        }
+        let d = i as i32 * 2;
+        if branch(op) {
+            transfer(&mut f, op, d);
+            if delayed(op) && (words.len() <= n || !alu(&mut f, words[n], d + 2, true)) {
+                w!(f;{LocalGet(0)} {LocalGet(BASE)} (d+2) I32Add (257) {Call(TRAP)} Return)
+            }
+            w!(f;{LocalGet(DEST)} Return)
+        } else if !alu(&mut f, op, d, false) {
+            w!(f;{LocalGet(0)} {LocalGet(BASE)} (d) I32Add (257) {Call(TRAP)} Return)
+        }
+    }
+    w!(f;{LocalGet(BASE)} (2*n) I32Add End);
+    f
+}
+pub fn compile(
+    blocks: &[(&[u16], usize)],
+    drivers: &[crate::program::Driver],
+    audio_bytes: usize,
+    dsp: &[crate::dsp::Image],
+    effects: &[Vec<u8>],
+) -> Vec<u8> {
+    let mut module = Module::new();
+    let mut ty = TypeSection::new();
+    ty.ty().function([I32, I32], [I32]);
+    ty.ty().function([I32, I32, I32], []);
+    ty.ty().function([I32], [I32]);
+    ty.ty().function([I32, I32, I32, I32], []);
+    ty.ty().function([I32, I32, I32], [I32]);
+    ty.ty().function([I32], []);
+    ty.ty().function([I32, I32, I32, I32, I32], [I32]);
+    module.section(&ty);
+    let mut imports = ImportSection::new();
+    imports.import(
+        "rt",
+        "memory",
+        MemoryType {
+            minimum: 1,
+            maximum: None,
+            shared: false,
+            memory64: false,
+            page_size_log2: None,
+        },
+    );
+    for (name, sig) in [
+        ("read", 0),
+        ("write", 1),
+        ("link", 2),
+        ("div1", 1),
+        ("mac", 3),
+        ("trap", 4),
+        ("mread", 0),
+        ("mwrite", 1),
+        ("cc", 6),
+        ("bad68", 2),
+    ] {
+        imports.import("rt", name, EntityType::Function(sig));
+    }
+    module.section(&imports);
+    let mut fs = FunctionSection::new();
+    fs.function(5);
+    let count = blocks.len() + audio_bytes / 2 + 1 + dsp.len() * 256;
+    for _ in 0..count {
+        fs.function(2);
+    }
+    fs.function(5);
+    module.section(&fs);
+    let mut tables = TableSection::new();
+    tables.table(TableType {
+        element_type: RefType::FUNCREF,
+        table64: false,
+        minimum: count as u64,
+        maximum: None,
+        shared: false,
+    });
+    module.section(&tables);
+    let mut exports = ExportSection::new();
+    exports.export("run", ExportKind::Func, RUN);
+    exports.export("effects", ExportKind::Func, RUN + 1 + count as u32);
+    module.section(&exports);
+    let mut el = ElementSection::new();
+    el.active(
+        None,
+        &ConstExpr::i32_const(0),
+        Elements::Functions(Cow::Owned((RUN + 1..RUN + 1 + count as u32).collect())),
+    );
+    module.section(&el);
+    let mut code = CodeSection::new();
+    let mut f = Function::new([(1, I32)]);
+    w!(f;{Loop(BlockType::Empty)} {LocalGet(0)} {Call(LINK)} {LocalTee(1)} (0) I32LtS {BrIf(1)}
+ {LocalGet(0)} {LocalGet(0)} {LocalGet(1)} {CallIndirect{type_index:2,table_index:0}} {I32Store(mem(PC))} {Br(0)} End End);
+    code.function(&f);
+    for &(w, n) in blocks {
+        code.function(&body(w, n));
+    }
+    for d in drivers {
+        for pc in (0..d.image.len() / 2).map(|i| i * 2) {
+            code.function(&sound_code::body(&d.image, pc));
+        }
+    }
+    let mut pair = Function::new([]);
+    w!(pair;[PC] (4) I32Add End);
+    code.function(&pair);
+    for image in dsp {
+        for (i, &word) in image.iter().enumerate() {
+            code.function(&dsp_code::body(word, i as u32));
+        }
+    }
+    code.function(&fx_code::render(effects));
+    module.section(&code);
+    module.finish()
+}
+
+#[path = "dsp_code.rs"]
+mod dsp_code;
+#[path = "fx_code.rs"]
+mod fx_code;
+#[path = "sound_code.rs"]
+pub(crate) mod sound_code;

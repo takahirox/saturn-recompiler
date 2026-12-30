@@ -1,0 +1,1598 @@
+//! A renderer instance has no disc, BIOS or CPU. It consumes one immutable
+//! video snapshot per field. Output words have RGBA byte order in Wasm.
+use crate::machine::VIDEO_BYTES;
+const BG: usize = 0x100000;
+const PAL: usize = 0x180000;
+const V: usize = 0x181000;
+struct View<'a>(&'a [u8]);
+#[inline]
+fn rgb(c: u16) -> u32 {
+    let c = c as u32;
+    let p = ((c & 31) << 3) | ((c & 992) << 6) | ((c & 31744) << 9);
+    0xff000000 | p | ((p >> 5) & 0x070707)
+}
+type Point = (i32, i32);
+// VDP1 stores the neutral correction as 16 per channel. Interpolate the
+// correction on the two polygon edges before interpolating along a span.
+fn gouraud(base: usize, shade: [usize; 4], x: Point, y: Point) -> usize {
+    // Shading is quantized to five bits on the edges before the next
+    // interpolation. A very steep change can cross multiple levels per dot.
+    let mix = |a: i32, b: i32, (i, n): Point| {
+        let d = b - a;
+        if d == 0 {
+            return a;
+        }
+        a + d.signum()
+            * sample_axis(
+                i as usize,
+                n as usize + 1,
+                d.unsigned_abs() as usize + 1,
+                d < 0,
+            ) as i32
+    };
+    let mut result = base & 0x8000;
+    for shift in [0, 5, 10] {
+        let [a, b, c, d] = shade.map(|v| ((v >> shift) & 31) as i32 - 16);
+        let diff = mix(mix(a, d, y), mix(b, c, y), x);
+        result |= ((((base >> shift) & 31) as i32 + diff).clamp(0, 31) as usize) << shift;
+    }
+    result
+}
+
+// A reduction samples the centre of each destination interval. A stretch
+// keeps the two endpoints. Resolve exact half steps toward the lower source
+// coordinate on a stretch, and the higher coordinate on a reduction.
+#[inline]
+fn sample_axis(i: usize, len: usize, source: usize, reverse: bool) -> usize {
+    if len == source || source == 0 {
+        return i;
+    }
+    if len < source {
+        ((2 * i + 1) * source - usize::from(reverse)) / (2 * len)
+    } else {
+        (2 * i * (source - 1) + len - 2 + usize::from(reverse)) / (2 * (len - 1))
+    }
+}
+
+#[inline]
+fn sample_column(
+    i: usize,
+    len: usize,
+    source: usize,
+    reverse: bool,
+    hss: bool,
+    odd: usize,
+) -> usize {
+    if hss && len < source {
+        // EOS is an index in the original picture, even when X is flipped.
+        2 * sample_axis(i, len, source / 2, reverse) + (odd ^ usize::from(reverse))
+    } else {
+        sample_axis(i, len, source, reverse)
+    }
+}
+fn distance(p: Point, q: Point) -> i32 {
+    (q.0 - p.0).abs().max((q.1 - p.1).abs())
+}
+fn lerp(p: Point, q: Point, i: i32, n: i32) -> Point {
+    if n == 0 {
+        return p;
+    }
+    let at = |x: i32, y: i32| x + ((y - x) * i + (y - x).signum() * (n / 2)) / n;
+    (at(p.0, q.0), at(p.1, q.1))
+}
+// Xsp, Ysp, dX, dY and the center have ten fractional bits. The
+// coefficient address uses the same precision, but the scale uses sixteen.
+struct Span {
+    center: [i64; 2],
+    start: [i64; 2],
+    step: [i64; 2],
+    scale: [i64; 2],
+    overflow: usize,
+    ctrl: usize,
+    address: i64,
+    delta: i64,
+    first: u32,
+}
+impl Span {
+    #[inline]
+    fn fetch(&self, view: &View, x: usize) -> u32 {
+        let index = ((self.address + self.delta * x as i64) >> 10) as usize;
+        let short = self.ctrl & 2 != 0;
+        let byte = index.wrapping_mul(if short { 2 } else { 4 });
+        let addr = if view.reg(14) & 0x8000 != 0 {
+            PAL + 0x800 + (byte & 0x7ff)
+        } else {
+            BG + (byte & 0x7ffff)
+        };
+        let hi = view.word(addr) as u32;
+        if short {
+            // Sign-extend the 15-bit Q10 value independently of the MSB.
+            (hi & 0x8000) << 16 | ((((hi << 17) as i32 >> 11) as u32) & 0xffffff)
+        } else {
+            hi << 16 | view.word(addr + 2) as u32
+        }
+    }
+    #[inline]
+    fn coefficient(&self, view: &View, x: usize) -> u32 {
+        if self.delta == 0 {
+            self.first
+        } else {
+            self.fetch(view, x)
+        }
+    }
+    fn at(&self, x: usize, l: &Layer, coefficient: u32) -> Option<(usize, usize)> {
+        let mut scale = self.scale;
+        let mut center = self.center;
+        if self.ctrl & 1 != 0 {
+            if coefficient >> 31 != 0 {
+                return None;
+            }
+            let k = ((coefficient << 8) as i32 >> 8) as i64;
+            match self.ctrl >> 2 & 3 {
+                0 => scale = [k, k],
+                1 => scale[0] = k,
+                2 => scale[1] = k,
+                _ => center[0] = k << 2,
+            }
+        }
+        let axis = |i: usize| {
+            ((center[i] + ((scale[i] * (self.start[i] + self.step[i] * x as i64)) >> 16)) >> 10)
+                as usize
+        };
+        let (u, v) = (axis(0), axis(1));
+        let (width, height) = if self.overflow == 3 {
+            (512, 512)
+        } else if l.bitmap {
+            (
+                if l.wide { 1024 } else { 512 },
+                if l.high { 512 } else { 256 },
+            )
+        } else {
+            (2048 << (l.plane & 1), 2048 << (l.plane >> 1))
+        };
+        if self.overflow != 0 && (u >= width || v >= height) {
+            return None;
+        }
+        Some((u & (width - 1), v & (height - 1)))
+    }
+}
+#[derive(Clone, Copy)]
+struct Dot {
+    color: u32,
+    bit: usize,
+    ratio: usize,
+    mix: bool,
+}
+fn combine(top: u32, second: u32, weight: usize, add: bool) -> u32 {
+    let mut out = 0xff000000;
+    for n in [0, 8, 16] {
+        let a = (top >> n) & 255;
+        let b = (second >> n) & 255;
+        let v = if add {
+            (a + b).min(255)
+        } else {
+            (a * (32 - weight as u32) + b * weight as u32) >> 5
+        };
+        out |= v << n;
+    }
+    out
+}
+#[derive(Clone, Copy)]
+struct Windows {
+    bounds: [(usize, usize); 2],
+}
+impl Windows {
+    fn hit(&self, ctrl: usize, x: usize, sw: bool) -> bool {
+        if ctrl & 0x2a == 0 {
+            return ctrl & 128 != 0;
+        }
+        let intersection = ctrl & 128 != 0;
+        for (i, inside) in self
+            .bounds
+            .iter()
+            .map(|&(a, b)| x >= a && x <= b)
+            .chain([sw])
+            .enumerate()
+        {
+            let mode = ctrl >> (2 * i);
+            if mode & 2 == 0 {
+                continue;
+            }
+            if (inside ^ (mode & 1 != 0)) != intersection {
+                return !intersection;
+            }
+        }
+        intersection
+    }
+}
+impl View<'_> {
+    fn windows(&self, y: usize, wide: bool) -> Windows {
+        let bounds = std::array::from_fn(|i| {
+            let w = 0xc0 + 8 * i;
+            if y < self.reg(w + 2) & 511 || y > self.reg(w + 6) & 511 {
+                return (1, 0);
+            }
+            let table = 0xd8 + 4 * i;
+            let ctrl = self.reg(table);
+            let (l, r) = if ctrl & 32768 != 0 {
+                let p = (((ctrl & 7) << 17) | (self.reg(table + 2) << 1)) & !3;
+                (self.vram(p + y * 4), self.vram(p + y * 4 + 2))
+            } else {
+                (self.reg(w), self.reg(w + 4))
+            };
+            if r == 65535 {
+                return (1, 0);
+            }
+            let shift = usize::from(!wide);
+            ((l & 1023) >> shift, (r & 1023) >> shift)
+        });
+        Windows { bounds }
+    }
+    fn scroll_line(&self, layer: &mut Layer, y: usize) {
+        let i = layer.index;
+        if i >= 2 {
+            return;
+        }
+        let mode = self.reg(0x9a) >> (8 * i);
+        let flags = mode & 14;
+        if flags == 0 {
+            return;
+        }
+        let interval = 1 << ((mode >> 4) & 3);
+        let base = 0xa0 + 4 * i;
+        let mut ptr = (((self.reg(base) & 7) << 17) | (self.reg(base + 2) << 1)) & !3;
+        ptr += y / interval * flags.count_ones() as usize * 4;
+        if flags & 2 != 0 {
+            let dx = layer.fraction[0] + (self.vram(ptr + 2) >> 8);
+            layer.scroll[0] += (self.vram(ptr) & 2047) + (dx >> 8);
+            layer.fraction[0] = dx & 255;
+            ptr += 4;
+        }
+        if flags & 4 != 0 {
+            layer.scroll[1] += self.vram(ptr) & 2047;
+            layer.fraction[1] += (y % interval) * layer.scale[1] + (self.vram(ptr + 2) >> 8);
+            layer.scale[1] = 0;
+            ptr += 4;
+        }
+        if flags & 8 != 0 {
+            layer.scale[0] = (self.vram(ptr) & 7) * 256 + (self.vram(ptr + 2) >> 8);
+        }
+    }
+    fn sprite_dot(&self, sp: u16) -> Option<(usize, Dot)> {
+        if sp == 0 {
+            return None;
+        }
+        let ctl = self.reg(0xe0);
+        let kind = ctl & 15;
+        let direct = kind < 8 && sp & 32768 != 0 && ctl & 32 != 0;
+        let value = if direct { 0 } else { sp as usize };
+        let id = (value >> [14, 13, 14, 13, 13, 12, 12, 12, 7, 7, 6, 0, 7, 7, 6, 0][kind])
+            & [3, 7, 1, 3, 3, 7, 7, 7, 1, 1, 3, 0, 1, 1, 3, 0][kind];
+        let pri = self.reg(0xf0 + id / 2 * 2) >> (id % 2 * 8) & 7;
+        if pri == 0 {
+            return None;
+        }
+        let code = (value >> [11, 11, 11, 11, 10, 11, 10, 9, 0, 6, 0, 6, 0, 6, 0, 6][kind])
+            & [7, 3, 7, 3, 7, 1, 3, 7, 0, 1, 0, 3, 0, 1, 0, 3][kind];
+        let mask = [
+            2047, 2047, 2047, 2047, 1023, 2047, 1023, 511, 127, 63, 63, 63, 255, 255, 255, 255,
+        ][kind];
+        let index = (value & mask) + ((self.reg(0xe6) >> 4 & 7) * 256);
+        let color = if direct { rgb(sp) } else { self.palette(index) };
+        let threshold = ctl >> 8 & 7;
+        let mix = self.reg(0xec) & 64 != 0
+            && match ctl >> 12 & 3 {
+                0 => pri <= threshold,
+                1 => pri == threshold,
+                2 => pri >= threshold,
+                _ => direct || self.palette_msb(index),
+            };
+        Some((
+            pri,
+            Dot {
+                color,
+                bit: 64,
+                ratio: self.reg(0x100 + code / 2 * 2) >> (code % 2 * 8) & 31,
+                mix,
+            },
+        ))
+    }
+    fn palette_msb(&self, index: usize) -> bool {
+        let i = match self.reg(14) >> 12 & 3 {
+            2 => (index & 1023) * 4,
+            1 => (index & 2047) * 2,
+            _ => (index & 1023) * 2,
+        };
+        self.word(PAL + i) & 0x8000 != 0
+    }
+    fn finish(&self, top: Dot, second: Dot, enable: bool) -> u32 {
+        let ctrl = self.reg(0xec);
+        let p = if top.mix && enable {
+            let weight = if ctrl & 0x200 != 0 {
+                second.ratio + 1
+            } else {
+                top.ratio + 1
+            };
+            combine(top.color, second.color, weight, ctrl & 0x100 != 0)
+        } else {
+            top.color
+        };
+        self.adjust(top.bit, p)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Layer {
+    map_register: usize,
+    enabled: bool,
+    index: usize,
+    priority: usize,
+    format: usize,
+    bitmap: bool,
+    wide: bool,
+    high: bool,
+    cell: usize,
+    pnc: usize,
+    plane: usize,
+    base: usize,
+    bmp_pal: usize,
+    offset: usize,
+    scroll: [usize; 2],
+    fraction: [usize; 2],
+    scale: [usize; 2],
+    vc: Option<(usize, usize)>,
+    solid: bool,
+}
+impl View<'_> {
+    #[inline]
+    fn word(&self, p: usize) -> usize {
+        (self.0[p] as usize) << 8 | self.0[p + 1] as usize
+    }
+    #[inline]
+    fn reg(&self, i: usize) -> usize {
+        self.word(V + i)
+    }
+    #[inline]
+    fn vram(&self, i: usize) -> usize {
+        self.word(BG + (i & 0x7fffe))
+    }
+    fn palette(&self, i: usize) -> u32 {
+        if self.reg(14) >> 12 & 3 == 2 {
+            let p = PAL + (i & 1023) * 4;
+            0xff000000 | ((self.word(p) as u32 & 255) << 16) | self.word(p + 2) as u32
+        } else {
+            let mask = if self.reg(14) >> 12 & 3 == 1 {
+                2047
+            } else {
+                1023
+            };
+            rgb(self.word(PAL + (i & mask) * 2) as u16)
+        }
+    }
+    fn rotation_bank(&self, line: usize, bank: usize) -> Span {
+        let addr = (((self.reg(0xbc) & 7) << 17) | (self.reg(0xbe) << 1)) & !0xff | (bank * 128);
+        let long = |off| ((self.vram(addr + off) << 16) | self.vram(addr + off + 2)) as u32;
+        let signed = |n: u32, bits: u32| ((n << (32 - bits)) as i32 >> (32 - bits)) as i64;
+        let fixed = |off, bits| signed(long(off), bits) >> 6;
+        let point = |off| signed(self.vram(addr + off) as u32, 14);
+        let y = line as i64;
+        let p = [point(52), point(54), point(56)];
+        let c = [point(60), point(62), point(64)];
+        let s = [
+            fixed(0, 29) + fixed(12, 19) * y,
+            fixed(4, 29) + fixed(16, 19) * y,
+            fixed(8, 29),
+        ];
+        let ctrl = self.reg(0xb4) >> (8 * bank);
+        let mut span = Span {
+            center: [0; 2],
+            start: [0; 2],
+            step: [0; 2],
+            scale: [signed(long(76), 24), signed(long(80), 24)],
+            overflow: self.reg(0x3a) >> (10 + 4 * bank) & 3,
+            ctrl,
+            address: ((((self.reg(0xb6) >> (8 * bank)) & 7) as i64) << 26)
+                + i64::from(long(84) >> 6)
+                + fixed(88, 26) * y,
+            delta: 0,
+            first: 0,
+        };
+        if ctrl & 1 != 0 {
+            // In coefficient-switch mode B supplies the line's alternate
+            // parameters. A's table decides which dots use them.
+            if bank == 0 || self.reg(0xb0) & 3 != 2 {
+                span.delta = fixed(92, 26);
+            }
+            span.first = span.fetch(self, 0);
+        }
+        for axis in 0..2 {
+            let m = 28 + axis * 12;
+            let row = [fixed(m, 20), fixed(m + 4, 20), fixed(m + 8, 20)];
+            span.center[axis] = (c[axis] << 10) + fixed(68 + axis * 4, 30);
+            for j in 0..3 {
+                span.center[axis] += row[j] * (p[j] - c[j]);
+                span.start[axis] += row[j] * (s[j] - (p[j] << 10));
+            }
+            span.start[axis] >>= 10;
+            span.step[axis] = (row[0] * fixed(20, 19) + row[1] * fixed(24, 19)) >> 10;
+        }
+        span
+    }
+    fn layer(&self, index: usize) -> Layer {
+        self.layer_bank(index, 0)
+    }
+    fn layer_bank(&self, index: usize, bank: usize) -> Layer {
+        let desc = if index < 2 {
+            self.reg(0x28) >> (index * 8)
+        } else {
+            self.reg(0x2a) >> (4 * (index - 2))
+        };
+        let rot = index == 4;
+
+        let plane = self.reg(0x3a) >> (2 * index + if rot { 4 * bank } else { 0 }) & 3;
+        let s = if index < 2 {
+            0x70 + index * 16
+        } else {
+            0x90 + (index - 2) * 4
+        };
+        Layer {
+            index,
+            map_register: if rot {
+                0x50 + bank * 16
+            } else {
+                0x40 + index * 4
+            },
+            enabled: self.reg(32) & (1 << index) != 0,
+            priority: self.reg(0xf8 + (index / 2) * 2) >> ((index % 2) * 8) & 7,
+            format: if rot {
+                desc >> 4 & 7
+            } else if index < 2 {
+                desc >> 4 & if index == 0 { 7 } else { 3 }
+            } else {
+                desc >> 1 & 1
+            },
+            bitmap: (index < 2 || rot) && desc & 2 != 0,
+            wide: if rot { desc & 4 != 0 } else { desc & 8 != 0 },
+            high: !rot && desc & 4 != 0,
+            cell: 8 << (desc & 1),
+            pnc: self.reg(0x30 + index * 2),
+            plane,
+            base: if rot {
+                self.reg(0x3e) >> (4 * bank) & 7
+            } else {
+                self.reg(0x3c) >> (index * 4) & 7
+            },
+            bmp_pal: if rot {
+                (self.reg(0x2e) & 7) * 256
+            } else {
+                (self.reg(0x2c) >> (index * 8) & 7) * 256
+            },
+            offset: if rot {
+                (self.reg(0xe6) & 7) * 256
+            } else {
+                (self.reg(0xe4) >> (index * 4) & 7) * 256
+            },
+            vc: if index < 2
+                && self.reg(0x9a) & (1 << (8 * index)) != 0
+                && self.reg(0x22) & (1 << index) == 0
+            {
+                let both = self.reg(0x9a) & 0x101 == 0x101;
+                let base = (self.reg(0x9c) & 7) * 0x20000 + (self.reg(0x9e) & !1) * 2;
+                Some(if both {
+                    (base + index * 4, 8)
+                } else {
+                    (base, 4)
+                })
+            } else {
+                None
+            },
+            scale: std::array::from_fn(|k| {
+                if index >= 2 {
+                    return 256;
+                }
+                let i = s + 8 + k * 4;
+                let v = (self.reg(i) & 7) * 256 + (self.reg(i + 2) >> 8);
+                if v == 0 {
+                    256
+                } else {
+                    v
+                }
+            }),
+            fraction: if index < 2 {
+                [self.reg(s + 2) >> 8, self.reg(s + 6) >> 8]
+            } else {
+                [0; 2]
+            },
+            scroll: if rot {
+                [0; 2]
+            } else {
+                [self.reg(s), self.reg(s + if index < 2 { 4 } else { 2 })]
+            },
+            solid: self.reg(32) & (256 << index) != 0,
+        }
+    }
+    fn pixel(&self, l: &Layer, x: usize, y: usize) -> Option<u32> {
+        // Add cell and line offsets before truncating. A fractional carry
+        // can move the right part of a bitmap scanline to the next row.
+        let mut fy = y * l.scale[1] + l.fraction[1];
+        if let Some((base, stride)) = l.vc {
+            let cell = (x + (l.scroll[0] & 7)) >> 3;
+            let addr = base + cell * stride;
+            fy += ((self.vram(addr) & 2047) << 8) + (self.vram(addr + 2) >> 8);
+        }
+        let mut x = (x * l.scale[0] + l.fraction[0]) / 256 + l.scroll[0];
+        let mut y = (fy >> 8) + l.scroll[1];
+        let (base, pal, pix) = if l.bitmap {
+            let w = if l.wide { 1024 } else { 512 };
+            let h = if l.high { 512 } else { 256 };
+            (l.base * 0x20000, l.bmp_pal, (y % h) * w + x % w)
+        } else {
+            // Plane and cell sizes are powers of two. Keep the hot path
+            // integer-only with no variable division per sampled tile.
+            let pw = l.plane & 1;
+            let ph = l.plane >> 1;
+            let cells = if l.index == 4 { 4 } else { 2 };
+            let plane = ((x >> (9 + pw)) & (cells - 1)) + cells * ((y >> (9 + ph)) & (cells - 1));
+            let page = ((x >> 9) & pw) + (((y >> 9) & ph) << pw);
+            let map = self.reg(l.map_register + plane / 2 * 2) >> (8 * (plane & 1)) & 63;
+            let shift = if l.cell == 8 { 3 } else { 4 };
+            let num = 9 - shift;
+            let len = if l.pnc & 0x8000 != 0 { 1 } else { 2 };
+            let start = ((l.base * 64 + map) & !((1 << (pw + ph)) - 1)) + page;
+            let cell = (((y & 511) >> shift) << num) + ((x & 511) >> shift);
+            let off = ((start << (2 * num)) + cell) << len;
+            let a = self.vram(off);
+            let (ch, pal, flip) = if len == 2 {
+                (self.vram(off + 2) & 0x7fff, (a & 127) * 16, a >> 14)
+            } else {
+                let ext = l.pnc & 0x4000 != 0;
+                let bits = if ext { 12 } else { 10 };
+                let low = a & ((1 << bits) - 1);
+                // Supplement bits keep their absolute bit positions. The
+                // extended character number replaces bits 10 and 11.
+                let chr = if l.cell == 8 {
+                    low | ((l.pnc & if ext { 28 } else { 31 }) << 10)
+                } else {
+                    (low << 2) | (l.pnc & 3) | ((l.pnc & if ext { 16 } else { 28 }) << 10)
+                };
+                (
+                    chr,
+                    if l.format == 0 {
+                        (a >> 12) * 16 + ((l.pnc & 0xe0) << 3)
+                    } else {
+                        (a >> 12) * 256
+                    },
+                    if ext { 0 } else { a >> 10 & 3 },
+                )
+            };
+            if flip & 1 != 0 {
+                x ^= l.cell - 1
+            }
+            if flip & 2 != 0 {
+                y ^= l.cell - 1
+            }
+            let part = ((y & (l.cell - 1)) >> 3) * 2 + ((x & (l.cell - 1)) >> 3);
+            (ch * 32, pal, part * 64 + (y & 7) * 8 + (x & 7))
+        };
+        let (color, key) = match l.format {
+            0 => {
+                let v = self.0[BG + ((base + pix / 2) & 0x7ffff)] as usize
+                    >> if pix & 1 != 0 { 0 } else { 4 }
+                    & 15;
+                if v == 0 && !l.solid {
+                    return None;
+                }
+                (self.palette(l.offset + pal + v), v)
+            }
+            1 => {
+                let v = self.0[BG + ((base + pix) & 0x7ffff)] as usize;
+                if v == 0 && !l.solid {
+                    return None;
+                }
+                (self.palette(l.offset + (pal & 0x700) + v), v)
+            }
+            2 => {
+                let v = self.vram(base + pix * 2) & 2047;
+                (self.palette(l.offset + v), v)
+            }
+            3 => {
+                let v = self.vram(base + pix * 2);
+                (rgb(v as u16), v & 0x8000)
+            }
+            _ => {
+                let a = self.vram(base + pix * 4);
+                let b = self.vram(base + pix * 4 + 2);
+                (0xff000000 | ((a as u32 & 255) << 16) | b as u32, a & 0x8000)
+            }
+        };
+        (key != 0 || l.solid).then_some(color)
+    }
+    fn adjust(&self, bit: usize, p: u32) -> u32 {
+        if self.reg(0x110) & bit == 0 {
+            return p;
+        }
+        let base = if self.reg(0x112) & bit == 0 {
+            0x114
+        } else {
+            0x11a
+        };
+        let mut out = 0xff000000;
+        for i in 0..3 {
+            let d = ((self.reg(base + i * 2) as i16) << 7) >> 7;
+            out |= ((((p >> (8 * i)) & 255) as i16 + d).clamp(0, 255) as u32) << (i * 8)
+        }
+        out
+    }
+    fn sprites(&self, out: &mut [u16], w: usize, h: usize) {
+        out.fill(0);
+        let (mut cx, mut cy) = (0i32, 0i32);
+        let mut a = 0;
+        let mut ret = 0;
+        let mut limit = 4_000_000i64;
+        let mut sys = (w as i32 - 1, h as i32 - 1);
+        let mut user = (0, 0, sys.0, sys.1);
+        let eight = self.word(V + 512) & 1 != 0;
+        for _ in 0..4096 {
+            if a > 0x7ffe0 {
+                break;
+            }
+            let cmd = self.word(a);
+            if cmd & 0x8000 != 0 {
+                break;
+            }
+            let pos = |offset| ((self.word(a + offset) as i16) << 3 >> 3) as i32;
+            let kind = cmd & 15;
+            if cmd & 0x4000 == 0 {
+                match kind {
+                    10 => {
+                        cx = pos(12);
+                        cy = pos(14)
+                    }
+                    9 => sys = (pos(20).min(w as i32 - 1), pos(22).min(h as i32 - 1)),
+                    8 => user = (pos(12), pos(14), pos(20), pos(22)),
+                    0..=2 | 4..=6 => {
+                        let size = self.word(a + 10);
+                        let tw = (size >> 8 & 63) * 8;
+                        let th = size & 255;
+                        let mode = self.word(a + 4);
+                        let color = self.word(a + 6);
+                        let src = self.word(a + 8) * 8;
+                        let points = std::array::from_fn::<_, 4, _>(|k| {
+                            (cx + pos(12 + k * 4), cy + pos(14 + k * 4))
+                        });
+                        let (mut x, mut y) = points[0];
+                        let table = self.word(a + 28) * 8;
+                        let shade = std::array::from_fn::<_, 4, _>(|q| {
+                            self.word((table + q * 2) & 0x7fffe)
+                        });
+                        let hss = matches!(kind, 1 | 2) && mode & 0x1000 != 0;
+                        let odd = self.reg(0x202) >> 4 & 1;
+                        let end = mode & 128 == 0 && kind < 4;
+                        let mut scanned = [0u16; 256];
+                        let mut ends = [0u8; 256];
+                        let mut plot = |i: i32,
+                                        j: i32,
+                                        mut tx: usize,
+                                        mut ty: usize,
+                                        horizontal: Point,
+                                        vertical: Point| {
+                            if i < 0 || j < 0 || i > sys.0 || j > sys.1 {
+                                return;
+                            }
+                            if mode & 0x400 != 0
+                                && ((i >= user.0 && i <= user.2 && j >= user.1 && j <= user.3)
+                                    == (mode & 0x200 != 0))
+                            {
+                                return;
+                            }
+                            if mode & 0x100 != 0 && (i ^ j) & 1 != 0 {
+                                return;
+                            }
+
+                            if cmd & 32 != 0 && th > 0 {
+                                ty = th - 1 - ty
+                            }
+                            let dir = |t: usize| {
+                                if cmd & 16 != 0 && tw != 0 {
+                                    tw - 1 - t
+                                } else {
+                                    t
+                                }
+                            };
+                            if end {
+                                let marker = |col: usize| {
+                                    let q = ty * tw + dir(col);
+                                    match mode >> 3 & 7 {
+                                        0 | 1 => {
+                                            self.0[(src + q / 2) & 0x7ffff]
+                                                >> (if q & 1 == 0 { 4 } else { 0 })
+                                                & 15
+                                                == 15
+                                        }
+                                        2..=4 => self.0[(src + q) & 0x7ffff] == 255,
+                                        _ => self.word((src + q * 2) & 0x7fffe) == 0x7fff,
+                                    }
+                                };
+                                // HSS drops the end-of-line counter on reduced spans.
+                                // A marker is still transparent unless ECD disables it.
+                                if hss && (horizontal.1 + 1) < tw as i32 {
+                                    if marker(tx) {
+                                        return;
+                                    }
+                                } else {
+                                    // Count source texels, including skipped texels on reduction.
+                                    // A repeated sample on enlargement counts only once.
+                                    if tx < scanned[ty] as usize && tx + 1 < scanned[ty] as usize {
+                                        scanned[ty] = 0;
+                                        ends[ty] = 0
+                                    }
+                                    while scanned[ty] as usize <= tx && ends[ty] < 2 {
+                                        ends[ty] += u8::from(marker(scanned[ty] as usize));
+                                        scanned[ty] += 1;
+                                    }
+                                    if ends[ty] >= 2 || marker(tx) {
+                                        return;
+                                    }
+                                }
+                            }
+                            tx = dir(tx);
+                            let q = ty * tw + tx;
+                            let (mut v, key) = if kind >= 4 {
+                                (color, 1)
+                            } else {
+                                match mode >> 3 & 7 {
+                                    t @ 0..=1 => {
+                                        let v = self.0[(src + q / 2) & 0x7ffff] as usize
+                                            >> if q & 1 == 0 { 4 } else { 0 }
+                                            & 15;
+                                        (
+                                            if t == 0 {
+                                                (color & !15) | v
+                                            } else {
+                                                self.word((color * 8 + v * 2) & 0x7fffe)
+                                            },
+                                            v,
+                                        )
+                                    }
+                                    t @ 2..=4 => {
+                                        let mask = (1 << (4 + t)) - 1;
+                                        let v = self.0[(src + q) & 0x7ffff] as usize & mask;
+                                        ((color & !mask) | v, v)
+                                    }
+                                    _ => {
+                                        let v = self.word((src + 2 * q) & 0x7fffe);
+                                        (v, v & 0x8000)
+                                    }
+                                }
+                            };
+                            if key == 0 && mode & 64 == 0 {
+                                return;
+                            }
+                            let dst = &mut out[j as usize * w + i as usize];
+                            if eight {
+                                v &= 255
+                            } else if mode & 0x8000 != 0 {
+                                v = *dst as usize | 0x8000
+                            } else if mode & 7 == 1 {
+                                if *dst & 0x8000 == 0 {
+                                    return;
+                                }
+                                v = 0x8000 | ((*dst as usize & 0x7bde) >> 1);
+                            } else {
+                                if mode & 4 != 0 {
+                                    v = gouraud(v, shade, horizontal, vertical)
+                                }
+                                let half = |n: usize| (n & 0x7bde) >> 1;
+                                v = match mode & 3 {
+                                    2 => 0x8000 | half(v),
+                                    3 if *dst & 0x8000 != 0 => {
+                                        0x8000 | (half(v) + half(*dst as usize))
+                                    }
+                                    _ => v,
+                                }
+                            }
+                            *dst = v as u16
+                        };
+                        if matches!(kind, 5 | 6) {
+                            for k in 0..if kind == 6 { 1 } else { 4 } {
+                                let (p, q) = (points[k], points[(k + 1) & 3]);
+                                let n = distance(p, q);
+                                limit -= n as i64 + 1;
+                                if limit < 0 {
+                                    return;
+                                }
+                                for i in 0..=n {
+                                    let (x, y) = lerp(p, q, i, n);
+                                    let (u, v) = match k {
+                                        0 => ((i, n), (0, n)),
+                                        1 => ((n, n), (i, n)),
+                                        2 => ((n - i, n), (n, n)),
+                                        _ => ((0, n), (n - i, n)),
+                                    };
+                                    plot(x, y, 0, 0, u, v)
+                                }
+                            }
+                        } else if kind == 4 || tw * th > 0 {
+                            if kind == 2 || kind == 4 {
+                                // VDP1 draws corresponding points on AD and BC as a sequence of
+                                // textured lines. This also covers skewed and degenerate quads.
+                                let [a, b, c, d] = points;
+                                let n = distance(a, d).max(distance(b, c));
+                                for j in 0..=n {
+                                    let p = lerp(a, d, j, n);
+                                    let q = lerp(b, c, j, n);
+                                    let m = distance(p, q);
+                                    limit -= m as i64 + 1;
+                                    if limit < 0 {
+                                        return;
+                                    }
+                                    let ty = if kind == 4 {
+                                        0
+                                    } else {
+                                        sample_axis(j as usize, n as usize + 1, th, cmd & 32 != 0)
+                                    };
+                                    if p.1.max(q.1) < 0 || p.1.min(q.1) > sys.1 {
+                                        continue;
+                                    }
+                                    let mut prev = p;
+                                    for i in 0..=m {
+                                        let (x, y) = lerp(p, q, i, m);
+                                        let tx = if kind == 4 {
+                                            0
+                                        } else {
+                                            sample_column(
+                                                i as usize,
+                                                m as usize + 1,
+                                                tw,
+                                                cmd & 16 != 0,
+                                                hss,
+                                                odd,
+                                            )
+                                        };
+                                        // Bridge diagonal steps in a filled primitive so
+                                        // neighboring spans cannot leave single-pixel holes.
+                                        if prev.0 != x && prev.1 != y {
+                                            let (u, v) = if (q.0 > p.0) == (q.1 > p.1) {
+                                                (prev.0, y)
+                                            } else {
+                                                (x, prev.1)
+                                            };
+                                            plot(u, v, tx, ty, (i, m), (j, n));
+                                        }
+                                        plot(x, y, tx, ty, (i, m), (j, n));
+                                        prev = (x, y);
+                                    }
+                                }
+                            } else {
+                                let (mut dw, mut dh) = (tw as i32, th as i32);
+                                if kind == 1 && cmd & 0xf00 != 0 {
+                                    dw = pos(16) + 1;
+                                    dh = pos(18) + 1;
+                                    x -= match cmd >> 8 & 3 {
+                                        2 => (dw - 1) / 2,
+                                        3 => dw - 1,
+                                        _ => 0,
+                                    };
+                                    y -= match cmd >> 10 & 3 {
+                                        2 => (dh - 1) / 2,
+                                        3 => dh - 1,
+                                        _ => 0,
+                                    };
+                                } else if kind == 1 {
+                                    let (right, bottom) = points[2];
+                                    dw = (right - x).abs() + 1;
+                                    dh = (bottom - y).abs() + 1;
+                                    x = x.min(right);
+                                    y = y.min(bottom)
+                                }
+                                for j in y.max(0)..(y + dh).min(h as i32) {
+                                    let ty = sample_axis(
+                                        (j - y) as usize,
+                                        dh as usize,
+                                        th,
+                                        cmd & 32 != 0,
+                                    );
+                                    for i in x.max(0)..(x + dw).min(w as i32) {
+                                        limit -= 1;
+                                        if limit < 0 {
+                                            return;
+                                        }
+                                        plot(
+                                            i,
+                                            j,
+                                            sample_column(
+                                                (i - x) as usize,
+                                                dw as usize,
+                                                tw,
+                                                cmd & 16 != 0,
+                                                hss,
+                                                odd,
+                                            ),
+                                            ty,
+                                            (i - x, dw - 1),
+                                            (j - y, dh - 1),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            match cmd >> 12 & 3 {
+                0 => a += 32,
+                1 => a = self.word(a + 2) * 8,
+                2 => {
+                    ret = a + 32;
+                    a = self.word(a + 2) * 8
+                }
+                _ => {
+                    if ret == 0 {
+                        break;
+                    }
+                    a = ret;
+                    ret = 0
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    fn draw(&self, pixels: &mut [u32], sprite: &mut [u16]) -> u32 {
+        self.compose(pixels, sprite, &mut Fields::default())
+    }
+    fn compose(&self, pixels: &mut [u32], sprite: &mut [u16], fields: &mut Fields) -> u32 {
+        let tv = self.reg(0);
+        let w = [320, 352, 640, 704][tv & 3];
+        let h = [224, 240, 256, 224][tv >> 4 & 3] * if tv & 192 == 192 { 2 } else { 1 };
+        if tv & 0x8000 == 0 {
+            pixels[..w * h].fill(0xff000000);
+            return ((w << 16) | h) as u32;
+        }
+        let mut base_layers = std::array::from_fn::<_, 5, _>(|i| self.layer(i));
+        let active = base_layers
+            .iter()
+            .filter(|l| l.enabled && l.priority > 0)
+            .count();
+        base_layers.sort_by_key(|l| {
+            (
+                !l.enabled || l.priority == 0,
+                7 - l.priority,
+                (l.index + 1) % 5,
+            )
+        });
+        let low_x = w >= 640 && self.reg(0x200) & 1 == 0;
+        let low_y = h >= 448 && self.reg(0x202) & 8 == 0;
+        let sx = w >> usize::from(low_x);
+        let sy = h >> usize::from(low_y);
+        self.sprites(&mut sprite[..sx * sy], sx, sy);
+        if low_x || low_y {
+            for j in (0..h).rev() {
+                for i in (0..w).rev() {
+                    sprite[j * w + i] =
+                        sprite[(j >> usize::from(low_y)) * sx + (i >> usize::from(low_x))];
+                }
+            }
+        }
+        fields.update(self, sprite, w, h);
+        let back = (self.reg(0xac) & 7) * 0x20000 + self.reg(0xae) * 2;
+        let mosaic = self.reg(0x22);
+        let ctrl = self.reg(0xec);
+        let mode = self.reg(0xb0) & 3;
+        let other = self.layer_bank(4, 1);
+        let sw_enabled = self.reg(0xe0) & 0x30 == 0x10 && (2..=7).contains(&(self.reg(0xe0) & 15));
+        for y in 0..h {
+            let mut row = base_layers;
+            let layers = &mut row[..active];
+            for layer in layers.iter_mut() {
+                self.scroll_line(layer, y);
+            }
+            let windows = self.windows(y, w >= 640);
+            let sy = if h >= 448 { y / 2 } else { y };
+            let rotate = self.reg(32) & 16 != 0;
+            let spans = std::array::from_fn::<_, 2, _>(|b| {
+                if rotate && (mode >= 2 || b == mode) {
+                    // Rotation parameters and coefficient addresses advance
+                    // once per scanline of the field, even when two fields
+                    // occupy separate rows of the output surface.
+                    let line = if mosaic & 16 != 0 {
+                        sy - sy % ((mosaic >> 12 & 15) + 1)
+                    } else {
+                        sy
+                    };
+                    Some(self.rotation_bank(line, b))
+                } else {
+                    None
+                }
+            });
+            let under = Dot {
+                color: rgb(self.vram(
+                    back + if self.reg(0xac) & 0x8000 != 0 {
+                        y * 2
+                    } else {
+                        0
+                    },
+                ) as u16),
+                bit: 32,
+                ratio: self.reg(0x10e) >> 8 & 31,
+                mix: false,
+            };
+            let line_color = if self.reg(0xe8) & 0x1f != 0 {
+                let addr = (self.reg(0xa8) & 7) * 0x20000 + self.reg(0xaa) * 2;
+                let index = self.vram(
+                    addr + if self.reg(0xa8) & 0x8000 != 0 {
+                        sy * 2
+                    } else {
+                        0
+                    },
+                ) & 2047;
+                Some((
+                    index,
+                    Dot {
+                        color: self.palette(index),
+                        bit: 0,
+                        ratio: self.reg(0x10e) & 31,
+                        mix: false,
+                    },
+                ))
+            } else {
+                None
+            };
+            for x in 0..w {
+                let i = y * w + x;
+                let sp = sprite[i];
+                let sw = sw_enabled && sp & 0x8000 != 0;
+                let mut front = None;
+                let mut second = under;
+                let mut obj = if sw || windows.hit(self.reg(0xd4) >> 8, x, sw) {
+                    None
+                } else {
+                    self.sprite_dot(sp)
+                };
+                for l in layers.iter() {
+                    if let Some((priority, dot)) = obj {
+                        if priority >= l.priority {
+                            obj = None;
+                            if front.is_some() {
+                                second = dot;
+                                break;
+                            }
+                            front = Some(dot);
+                            if !dot.mix {
+                                break;
+                            }
+                        }
+                    }
+                    let win = self.reg(0xd0 + l.index / 2 * 2) >> (l.index % 2 * 8);
+                    if windows.hit(win, x, sw) {
+                        continue;
+                    }
+                    let bit = 1 << l.index;
+                    let (mut u, mut v) = (x, y);
+                    if mosaic & bit != 0 {
+                        u -= u % ((mosaic >> 8 & 15) + 1);
+                        v -= v % ((mosaic >> 12 & 15) + 1);
+                    }
+                    let mut l = l;
+                    let mut line_offset = None;
+                    if l.index == 4 {
+                        let dot = if w >= 640 { u / 2 } else { u };
+                        let mut b = match mode {
+                            1 => 1,
+                            3 => usize::from(windows.hit(self.reg(0xd6), x, sw)),
+                            _ => 0,
+                        };
+                        let mut span = spans[b].as_ref().unwrap();
+                        let mut coefficient = span.coefficient(self, dot);
+                        if span.ctrl & 0x13 == 0x11 {
+                            line_offset = Some((coefficient >> 24 & 127) as usize);
+                        }
+                        if mode == 2 && coefficient >> 31 != 0 {
+                            b = 1;
+                            span = spans[1].as_ref().unwrap();
+                            coefficient = span.first;
+                        }
+                        if b == 1 {
+                            l = &other
+                        }
+                        let Some(pos) = span.at(dot, l, coefficient) else {
+                            continue;
+                        };
+                        (u, v) = pos;
+                    }
+                    if let Some(color) = self.pixel(l, u, v) {
+                        let dot = Dot {
+                            color,
+                            bit,
+                            ratio: self.reg(0x108 + 2 * (l.index / 2)) >> (l.index % 2 * 8) & 31,
+                            mix: ctrl & bit != 0,
+                        };
+                        if front.is_some() {
+                            second = dot;
+                            break;
+                        }
+                        front = Some(dot);
+                        if !dot.mix {
+                            break;
+                        }
+                        if let Some((index, mut line)) =
+                            line_color.filter(|_| self.reg(0xe8) & bit != 0)
+                        {
+                            if let Some(low) = line_offset {
+                                line.color = self.palette((index & !127) | low);
+                            }
+                            second = line;
+                            break;
+                        }
+                    }
+                }
+                if let Some((_, dot)) = obj {
+                    if front.is_none() {
+                        front = Some(dot)
+                    } else if second.bit == 32 {
+                        second = dot
+                    }
+                }
+                let top = front.unwrap_or(under);
+                pixels[i] = self.finish(
+                    top,
+                    second,
+                    top.mix && !windows.hit(self.reg(0xd6) >> 8, x, sw),
+                );
+            }
+        }
+
+        ((w << 16) | h) as u32
+    }
+}
+// Keep the last drawn lines of the two fields separately. The worker can
+// consume non-consecutive snapshots; weaving across such a gap produces
+// combing, so the first new field is reconstructed from its full command list.
+#[derive(Default)]
+struct Fields {
+    banks: [Vec<u16>; 2],
+    geometry: (usize, usize, usize),
+    last: Option<(usize, u32)>,
+    shown: usize,
+    manual_epoch: u32,
+}
+impl Fields {
+    fn update(&mut self, v: &View<'_>, buf: &mut [u16], w: usize, h: usize) {
+        let ctrl = v.reg(0x202);
+        let interlace = h >= 448 && ctrl & 8 != 0;
+        let manual = ctrl & 2 != 0;
+        let geometry = (w, h, (ctrl & 10) | (v.reg(0x200) & 1) << 4);
+        let serial = ((v.reg(0x3f0) << 16) | v.reg(0x3f2)) as u32;
+        let epoch = ((v.reg(0x3f4) << 16) | v.reg(0x3f6)) as u32;
+        if self.geometry != geometry {
+            self.geometry = geometry;
+            self.last = None;
+            self.shown = 0;
+            for bank in &mut self.banks {
+                bank.clear()
+            }
+        }
+        if interlace && v.reg(0x3f8) & 1 != 0 {
+            // No previous field is used by this presentation mode. Resume
+            // weaving only once a fresh adjacent pair has been captured.
+            self.last = None;
+        } else if interlace {
+            let parity = ctrl >> 2 & 1;
+            let old = 1 - parity;
+            let adjacent = self.last == Some((old, serial.wrapping_sub(1)));
+            let current = &mut self.banks[parity];
+            current.resize(w * h / 2, 0);
+            for y in 0..h / 2 {
+                let i = (2 * y + parity) * w;
+                current[y * w..(y + 1) * w].copy_from_slice(&buf[i..i + w]);
+            }
+            // The preview can reconstruct both parities from this command
+            // list without modifying the SH-2's view of the VDP registers.
+            if adjacent {
+                let prev = &self.banks[old];
+                for y in 0..h / 2 {
+                    let i = (2 * y + old) * w;
+                    buf[i..i + w].copy_from_slice(&prev[y * w..(y + 1) * w])
+                }
+            }
+            self.last = Some((parity, serial));
+        } else if manual {
+            let new = 1 - self.shown;
+            self.banks[new].resize(w * h, 0);
+            self.banks[new].copy_from_slice(&buf[..w * h]);
+            if self.last.is_none() || epoch != self.manual_epoch {
+                self.shown = new;
+                self.manual_epoch = epoch;
+            }
+            buf[..w * h].copy_from_slice(&self.banks[self.shown]);
+            self.last = Some((self.shown, serial));
+        }
+    }
+}
+
+struct Raster {
+    fields: Fields,
+    data: Vec<u8>,
+    frame: Vec<u32>,
+    sprite: Vec<u16>,
+}
+thread_local! {static RASTER:std::cell::RefCell<Raster>=std::cell::RefCell::new(Raster{fields:Fields::default(),data:vec![0;VIDEO_BYTES],frame:vec![0;704*512],sprite:vec![0;704*512]})}
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
+pub fn video_input() -> *mut u8 {
+    RASTER.with_borrow_mut(|r| r.data.as_mut_ptr())
+}
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
+pub fn pixels() -> *const u32 {
+    RASTER.with_borrow(|r| r.frame.as_ptr())
+}
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
+pub fn render() -> u32 {
+    RASTER.with_borrow_mut(|r| View(&r.data).compose(&mut r.frame, &mut r.sprite, &mut r.fields))
+}
+#[test]
+fn channels() {
+    assert_eq!(rgb(31).to_le_bytes(), [255, 0, 0, 255]);
+    assert_eq!(rgb(0x7c00).to_le_bytes(), [0, 0, 255, 255])
+}
+
+#[test]
+fn skewed_edges_and_full_height() {
+    let mut data = vec![0; VIDEO_BYTES];
+    let mut write = |off: usize, v: u16| data[off..off + 2].copy_from_slice(&v.to_be_bytes());
+    write(V, 0x80c3);
+    write(V + 0x202, 8);
+    write(V + 0xe0, 32);
+    write(V + 0xf0, 1);
+    write(0, 4);
+    write(6, 0x801f);
+    for (i, v) in [10, 10, 30, 10, 40, 20, 20, 20].iter().enumerate() {
+        write(12 + 2 * i, *v)
+    }
+    write(32, 0x8000);
+    let mut pixels = vec![0; 704 * 448];
+    let mut sprites = vec![0; 704 * 448];
+    let size = View(&data).draw(&mut pixels, &mut sprites);
+    assert_eq!(size, (704 << 16) | 448);
+    for y in 10..=20 {
+        assert_eq!(pixels[y * 704 + 44], rgb(31))
+    }
+    assert_eq!(pixels[20 * 704 + 22], rgb(0));
+    assert_eq!(pixels[10 * 704 + 78], rgb(0));
+}
+#[test]
+fn rotation_identity() {
+    let mut data = vec![0; VIDEO_BYTES];
+    for i in [16, 20, 28, 44, 76, 80] {
+        data[BG + i..BG + i + 4].copy_from_slice(&65536u32.to_be_bytes())
+    }
+    let v = View(&data);
+    let span = v.rotation_bank(101, 0);
+    assert_eq!(span.at(67, &v.layer(4), 0), Some((67, 101)));
+}
+
+#[cfg(test)]
+mod accuracy {
+    use super::*;
+    fn wr(data: &mut [u8], i: usize, v: u16) {
+        data[i..i + 2].copy_from_slice(&v.to_be_bytes())
+    }
+    fn image(data: &[u8]) -> Vec<u32> {
+        let mut frame = vec![0; 320 * 224];
+        View(data).draw(&mut frame, &mut vec![0; 320 * 224]);
+        frame
+    }
+    #[test]
+    fn coefficient_switch_and_line_color_follow_the_dot() {
+        let mut d = vec![0; VIDEO_BYTES];
+        for (reg, value) in [
+            (0, 0x8000),
+            (0x20, 16),
+            (0x2a, 0x1200),
+            (0x3e, 0x21),
+            (0xfc, 1),
+            (0xb0, 2),
+            (0xb4, 0x11),
+            (0xe8, 16),
+            (0xec, 0x110),
+            (0xaa, 0x600),
+        ] {
+            wr(&mut d, V + reg, value);
+        }
+        // Both bitmaps are solid. The address advances half an entry per
+        // dot and one entry per line, producing a diagonal A/B boundary.
+        wr(&mut d, BG + 84, 0x100);
+        wr(&mut d, BG + 88, 1);
+        wr(&mut d, BG + 94, 0x8000);
+        for (i, val) in [0x8300, 0x8400, 0x0501, 0x0601].into_iter().enumerate() {
+            wr(&mut d, BG + 0x400 + i * 4, val);
+        }
+        wr(&mut d, BG + 0xc00, 0x180);
+        wr(&mut d, BG + 0x20000, 0x0101);
+        wr(&mut d, BG + 0x40000, 0x0202);
+        wr(&mut d, PAL + 2, 31);
+        wr(&mut d, PAL + 4, 992);
+        for n in 3..=6 {
+            wr(&mut d, PAL + (0x180 + n) * 2, (n << 10) as u16);
+        }
+        let f = image(&d);
+        for (x, n) in [3, 3, 4, 4, 5, 5, 6, 6].into_iter().enumerate() {
+            let color = rgb(if x < 4 { 992 } else { 31 }) | rgb(n << 10);
+            assert_eq!(f[x], color);
+            if x >= 2 {
+                assert_eq!(f[320 + x - 2], color);
+            }
+        }
+    }
+    #[test]
+    fn signed_short_coefficients_wrap_in_color_ram() {
+        let mut d = vec![0; VIDEO_BYTES];
+        wr(&mut d, V + 14, 0x8000);
+        wr(&mut d, V + 0xb4, 3);
+        wr(&mut d, BG + 92, 0xffff);
+        wr(&mut d, BG + 20, 1);
+        wr(&mut d, BG + 28, 1);
+        wr(&mut d, PAL + 0x800, 0x8000);
+        wr(&mut d, PAL + 0xffe, 0x7c00);
+        let v = View(&d);
+        let s = v.rotation_bank(0, 0);
+        assert_eq!(s.first, 0x80000000);
+        assert_eq!(s.at(0, &v.layer(4), s.first), None);
+        assert_eq!(s.at(1, &v.layer(4), s.coefficient(&v, 1)), Some((2047, 0)));
+    }
+    #[test]
+    fn high_resolution_rotation_uses_field_lines_and_normal_dot_clock() {
+        let mut d = vec![0; VIDEO_BYTES];
+        for (reg, value) in [
+            (0, 0x80c3),
+            (0x20, 16),
+            (0x2a, 0x1200),
+            (0x3e, 1),
+            (0xfc, 1),
+        ] {
+            wr(&mut d, V + reg, value);
+        }
+        for off in [16, 20, 28, 44, 76, 80] {
+            wr(&mut d, BG + off, 1);
+        }
+        wr(&mut d, PAL + 2, 31);
+        wr(&mut d, PAL + 4, 992);
+        wr(&mut d, PAL + 6, 31744);
+        wr(&mut d, BG + 0x20000, 0x0102);
+        wr(&mut d, BG + 0x20200, 0x0300);
+        let mut frame = vec![0; 704 * 448];
+        View(&d).draw(&mut frame, &mut vec![0; 704 * 448]);
+        assert_eq!(&frame[..4], &[rgb(31), rgb(31), rgb(992), rgb(992)]);
+        assert_eq!(&frame[704..708], &frame[..4]);
+        assert_eq!(&frame[1408..1410], &[rgb(31744); 2]);
+        // Without double-density interlace, each output row is a field line.
+        wr(&mut d, V, 0x8003);
+        View(&d).draw(&mut frame, &mut vec![0; 704 * 448]);
+        assert_eq!(&frame[704..706], &[rgb(31744); 2]);
+    }
+    #[test]
+    fn extended_character_address_and_palette_mirroring() {
+        let mut d = vec![0; VIDEO_BYTES];
+        wr(&mut d, V + 0x30, 0xc004);
+        wr(&mut d, V + 0x40, 1);
+        wr(&mut d, BG + 8192, 1);
+        wr(&mut d, BG + 0x20020, 0x1000);
+        wr(&mut d, PAL + 2, 31);
+        wr(&mut d, PAL + 2050, 992);
+        let v = View(&d);
+        assert_eq!(v.pixel(&v.layer(0), 0, 0), Some(rgb(31)));
+        assert_eq!(v.palette(1025), rgb(31));
+        wr(&mut d, V + 14, 4096);
+        assert_eq!(View(&d).palette(1025), rgb(992));
+    }
+    #[test]
+    fn subpixel_scroll_accumulates_before_rounding() {
+        let mut d = vec![0; VIDEO_BYTES];
+        wr(&mut d, V + 0x28, 0x32);
+        wr(&mut d, V + 0x7a, 0x8000);
+        wr(&mut d, V + 0x72, 0x8000);
+        wr(&mut d, BG, 0x801f);
+        wr(&mut d, BG + 2, 0x83e0);
+        let v = View(&d);
+        assert_eq!(v.pixel(&v.layer(0), 0, 0), Some(rgb(31)));
+        assert_eq!(v.pixel(&v.layer(0), 1, 0), Some(rgb(992)));
+    }
+    #[test]
+    fn foreground_and_back_screen() {
+        let mut d = vec![0; VIDEO_BYTES];
+        for (r, v) in [
+            (0, 0x8000),
+            (32, 1),
+            (0x28, 0x32),
+            (0xf8, 1),
+            (0xec, 1),
+            (0x108, 15),
+            (0xae, 500),
+        ] {
+            wr(&mut d, V + r, v)
+        }
+        wr(&mut d, BG, 0x801f);
+        wr(&mut d, BG + 1000, 0x7c00);
+        assert_eq!(image(&d)[0], 0xff7f007f);
+        wr(&mut d, V + 0xec, 0x101);
+        assert_eq!(image(&d)[0], 0xffff00ff);
+        wr(&mut d, V + 0xd6, 0x0200);
+        assert_eq!(image(&d)[0], 0xff0000ff);
+        wr(&mut d, V + 0xd0, 2);
+        assert_eq!(image(&d)[0], 0xffff0000);
+    }
+    #[test]
+    fn combine_two_backgrounds_and_sprite() {
+        let mut d = vec![0; VIDEO_BYTES];
+        for (r, v) in [
+            (0, 0x8000),
+            (32, 3),
+            (0x28, 0x3232),
+            (0x3c, 0x10),
+            (0xf8, 0x102),
+            (0xf0, 3),
+            (0xe0, 0x1320),
+            (0xec, 65),
+            (0x100, 15),
+            (0x108, 15),
+        ] {
+            wr(&mut d, V + r, v)
+        }
+        wr(&mut d, BG, 0x801f);
+        wr(&mut d, BG + 0x20000, 0xfc00);
+        wr(&mut d, 0, 4);
+        wr(&mut d, 6, 0x83e0);
+        wr(&mut d, 32, 0x8000);
+        assert_eq!(image(&d)[0], 0xff007f7f);
+        wr(&mut d, 0, 0x8000);
+        assert_eq!(image(&d)[0], 0xff7f007f);
+    }
+    #[test]
+    fn fractional_vertical_scroll_carries_at_a_cell_boundary() {
+        let mut d = vec![0; VIDEO_BYTES];
+        for (r, v) in [(0x28, 0x32), (0x9a, 7), (0x9e, 0x800), (0xa2, 0x900)] {
+            wr(&mut d, V + r, v);
+        }
+        // Start at 192/256 of a line. Only the next cell adds 64/256.
+        wr(&mut d, BG + 0x1206, 0xc000);
+        wr(&mut d, BG + 0x1006, 0x4000);
+        wr(&mut d, BG + 14, 0x801f);
+        wr(&mut d, BG + 1024 + 16, 0x83e0);
+        let v = View(&d);
+        let mut l = v.layer(0);
+        v.scroll_line(&mut l, 0);
+        assert_eq!(v.pixel(&l, 7, 0), Some(rgb(31)));
+        assert_eq!(v.pixel(&l, 8, 0), Some(rgb(992)));
+        wr(&mut d, V + 0x9a, 0x101);
+        let v = View(&d);
+        assert_eq!(v.layer(0).vc, Some((0x1000, 8)));
+        assert_eq!(v.layer(1).vc, Some((0x1004, 8)));
+    }
+    #[test]
+    fn line_scroll_and_window() {
+        let mut d = vec![0; VIDEO_BYTES];
+        for (r, v) in [
+            (0, 0x8000),
+            (32, 1),
+            (0x28, 0x32),
+            (0xf8, 1),
+            (0x9a, 14),
+            (0xa2, 1024),
+            (0xd0, 3),
+            (0xc4, 2),
+        ] {
+            wr(&mut d, V + r, v)
+        }
+        wr(&mut d, BG + 2048, 2);
+        wr(&mut d, BG + 2052, 1);
+        wr(&mut d, BG + 2056, 1);
+        for i in 0..3 {
+            wr(&mut d, BG + 1028 + i * 2, 0x801f)
+        }
+        assert_eq!(image(&d)[..3], [rgb(31), rgb(31), rgb(0)]);
+        let w = Windows {
+            bounds: [(0, 5), (3, 7)],
+        };
+        assert!(w.hit(0x0a, 1, false));
+        assert!(!w.hit(0x8a, 1, false));
+        assert!(w.hit(0x8a, 4, false));
+    }
+    #[test]
+    fn high_speed_shrink_selects_source_parity_before_flip() {
+        let mut d = vec![0; VIDEO_BYTES];
+        for (reg, v) in [
+            (0, 2),
+            (4, 0x1000),
+            (8, 64),
+            (10, 0x101),
+            (16, 3),
+            (20, 3),
+            (32, 0x8000),
+        ] {
+            wr(&mut d, reg, v);
+        }
+        d[512..516].copy_from_slice(&[0x1f, 0x2f, 0x34, 0x56]);
+        let mut out = [0; 4];
+        View(&d).sprites(&mut out, 4, 1);
+        assert_eq!(out, [1, 2, 3, 5]);
+        wr(&mut d, V + 0x202, 16);
+        View(&d).sprites(&mut out, 4, 1);
+        assert_eq!(out, [0, 0, 4, 6]);
+        wr(&mut d, 4, 0x1080);
+        wr(&mut d, 0, 0x12);
+        View(&d).sprites(&mut out, 4, 1);
+        assert_eq!(out, [6, 4, 15, 15]);
+        wr(&mut d, 0, 1);
+        wr(&mut d, 20, 7);
+        let mut full = [0; 8];
+        View(&d).sprites(&mut full, 8, 1);
+        assert_eq!(full, [1, 15, 2, 15, 3, 4, 5, 6]);
+    }
+    #[test]
+    fn repeated_marker_is_one_end_code() {
+        let mut d = vec![0; VIDEO_BYTES];
+        wr(&mut d, 0, 1);
+        wr(&mut d, 8, 64);
+        wr(&mut d, 10, 0x101);
+        wr(&mut d, 20, 15);
+        wr(&mut d, 32, 0x8000);
+        d[512..516].copy_from_slice(&[0x1f, 0x2f, 0x34, 0x56]);
+        let mut out = [0; 16];
+        View(&d).sprites(&mut out, 16, 1);
+        assert_eq!(out, [1, 1, 0, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        wr(&mut d, 4, 128);
+        View(&d).sprites(&mut out, 16, 1);
+        assert_eq!(out[2], 15);
+        assert_eq!(out[15], 6);
+    }
+    #[test]
+    fn neutral_shade_clamp_and_shadow() {
+        assert_eq!(gouraud(0x9123, [0x4210; 4], (3, 4), (1, 2)), 0x9123);
+        assert_eq!(
+            gouraud(0x8019, [0x4210, 0x421f, 0x421f, 0x4210], (5, 5), (4, 10)),
+            0x801f
+        );
+        let mut d = vec![0; VIDEO_BYTES];
+        for (r, v) in [(0, 4), (6, 0xffff), (32, 4), (36, 1), (64, 0x8000)] {
+            wr(&mut d, r, v)
+        }
+        let mut out = [0; 2];
+        View(&d).sprites(&mut out, 2, 1);
+        assert_eq!(out, [0xbdef, 0]);
+    }
+}
+
+#[test]
+fn fields_preserve_opposite_parity_only_when_adjacent() {
+    let mut fields = Fields::default();
+    let mut data = vec![0; VIDEO_BYTES];
+    let mut buf = vec![1; 448];
+    data[V + 0x203] = 8;
+    fields.update(&View(&data), &mut buf, 1, 448);
+    data[V + 0x203] = 12;
+    data[V + 0x3f3] = 1;
+    buf.fill(2);
+    fields.update(&View(&data), &mut buf, 1, 448);
+    assert_eq!(buf[..4], [1, 2, 1, 2]);
+    data[V + 0x203] = 8;
+    data[V + 0x3f3] = 2;
+    data[V + 0x3f9] = 1;
+    buf.fill(7);
+    fields.update(&View(&data), &mut buf, 1, 448);
+    assert_eq!(buf[..4], [7; 4]);
+    data[V + 0x3f9] = 0;
+    data[V + 0x203] = 12;
+    data[V + 0x3f3] = 5;
+    buf.fill(3);
+    fields.update(&View(&data), &mut buf, 1, 448);
+    assert_eq!(buf[..4], [3, 3, 3, 3]);
+    data[V + 0x203] = 2;
+    let mut small = vec![5; 4];
+    fields.update(&View(&data), &mut small, 2, 2);
+    small.fill(6);
+    fields.update(&View(&data), &mut small, 2, 2);
+    assert_eq!(small, [5; 4]);
+    data[V + 0x3f7] = 1;
+    small.fill(7);
+    fields.update(&View(&data), &mut small, 2, 2);
+    assert_eq!(small, [7; 4]);
+}

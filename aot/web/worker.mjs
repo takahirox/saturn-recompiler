@@ -1,0 +1,253 @@
+import { start, backupStore, Pad, PcmQueue } from "./engine.mjs";
+const pad = new Pad();
+let step = false,
+  checkpoint,
+  finish;
+let paused = false,
+  muted = false,
+  progressive = true;
+onmessage = async ({ data }) => {
+  if (data.checkpoint) {
+    if (checkpoint) checkpoint();
+    return;
+  }
+  if (data.finish) {
+    if (finish) await finish();
+    postMessage({ finished: true });
+    return;
+  }
+  if (data.step) {
+    if (paused) step = true;
+    return;
+  }
+  if (data.control) {
+    pad.update(data.pad, data.reset || data.paused || paused);
+    ({ paused, muted, progressive } = data);
+    return;
+  }
+  try {
+    const { file, bios, canvas, mode, persist } = data;
+    const queue = data.audioMemory ? new PcmQueue(data.audioMemory) : null;
+    const engine = await start(file, bios, mode, (progress) =>
+      postMessage({ progress }),
+    );
+    let store,
+      revision = 0,
+      pending = false;
+    if (persist) {
+      try {
+        const db = await backupStore();
+        const saved = await db.load();
+        if (saved) engine.backup().set(saved);
+        store = db;
+        postMessage({
+          save: saved ? "Loaded saved internal memory." : "Autosave enabled.",
+        });
+      } catch {
+        postMessage({
+          save: "Could not read internal memory. Autosave disabled.",
+        });
+      }
+    }
+    const replay = data.replay;
+    const second = replay ? replay.second : data.second;
+    engine.rt.connect_second_pad(+!!second);
+    let frame = 0,
+      previous = 0;
+    const events = [];
+    if (replay) {
+      // Only replay controller input. Never hydrate guest execution memory
+      // from serialized native pointers or executable data.
+      if (
+        replay.program !== engine.info.program ||
+        !(replay.ram instanceof Uint8Array) ||
+        replay.ram.length !== 65536 ||
+        !Number.isSafeInteger(replay.frame) ||
+        replay.frame < 1 ||
+        replay.frame > 0xffffffff ||
+        !(replay.events instanceof Uint32Array) ||
+        replay.events.length % 2
+      )
+        throw Error("Incompatible save");
+      store = null;
+      engine.backup().set(replay.ram);
+      postMessage({ save: "Restored session · RAM autosave off" });
+    }
+    const ram = engine.backup().slice();
+    if (replay) {
+      let pos = 0;
+      while (frame < replay.frame) {
+        if (frame % 120 === 0)
+          postMessage({ progress: "Replay · " + frame + " / " + replay.frame });
+        if (pos < replay.events.length && replay.events[pos] === frame) {
+          previous = replay.events[pos + 1];
+          events.push(frame, previous);
+          pos += 2;
+        }
+        frame = engine.field(previous);
+        if (engine.st(0)) throw Error("Replay stopped at " + frame);
+      }
+      if (
+        pos !== replay.events.length ||
+        engine.st(1) !== replay.pc ||
+        engine.st(2) !== replay.slave ||
+        engine.st(8) !== replay.cd
+      )
+        throw Error("Replay diverged");
+    }
+    checkpoint = () =>
+      postMessage({
+        checkpoint: {
+          program: engine.info.program,
+          ram,
+          events: Uint32Array.from(events),
+          frame,
+          second,
+          pc: engine.st(1),
+          slave: engine.st(2),
+          cd: engine.st(8),
+          date: Date.now(),
+        },
+      });
+    let saving;
+    finish = async () => {
+      paused = true;
+      await saving;
+      flush();
+      await saving;
+    };
+    function flush() {
+      if (!store || pending || engine.st(226) === revision) return;
+      pending = true;
+      const next = engine.st(226);
+      saving = store.save(engine.backup().slice()).then(
+        () => {
+          revision = next;
+          pending = false;
+          postMessage({ save: "Internal memory saved." });
+        },
+        () => {
+          store = null;
+          postMessage({
+            save: "Save failed. Check browser storage.",
+          });
+        },
+      );
+    }
+    const memory = new SharedArrayBuffer(16 + engine.snapshot().length);
+    const flags = new Int32Array(memory, 0, 4),
+      video = new Uint8Array(memory, 16);
+    const worker = new Worker("./render.mjs", { type: "module" });
+    await new Promise((ok, fail) => {
+      worker.onerror = (e) => fail(Error(e.message));
+      worker.onmessage = ok;
+      worker.postMessage({ runtime: engine.runtime, memory, canvas }, [canvas]);
+    });
+    let failed = false;
+    worker.onerror = (e) => {
+      failed = true;
+      postMessage({ error: "Rendering stopped. " + e.message });
+    };
+    postMessage({ info: engine.info });
+    const silence = new Int16Array(735 * 2);
+    let read = 0,
+      progress = performance.now();
+    let deadline = performance.now(),
+      last = deadline,
+      seq = 0,
+      lastField = frame,
+      slotStarts = 0,
+      directPeak = 0;
+    // Nested setTimeout(0) is clamped in Chromium. Post a task instead
+    // when behind schedule so input messages still get their turn.
+    const tasks = new MessageChannel();
+    tasks.port1.onmessage = pump;
+    function pump() {
+      if (failed) return;
+      try {
+        if (paused && !step) {
+          flush();
+          deadline = performance.now();
+          setTimeout(pump, 35);
+          return;
+        }
+        // A suspended AudioContext must never stall the CPU/video workers.
+        if (queue && !muted) {
+          const cursor = Atomics.load(queue.state, 1);
+          if (read !== cursor) {
+            read = cursor;
+            progress = performance.now();
+          }
+        }
+        const single = step && paused;
+        step = false;
+        const input = pad.sample() >>> 0;
+        if (input !== previous) {
+          events.push(frame, input);
+          previous = input;
+        }
+        const f = (frame = engine.field(input));
+        slotStarts += engine.st(248);
+        directPeak = Math.max(directPeak, engine.st(247));
+        if (!Atomics.load(flags, 0)) {
+          engine.copyVideo(video);
+          // Private display metadata, outside the guest's MMIO ranges.
+          video[0x1813f9] = Number(progressive);
+          Atomics.store(flags, 0, 1);
+          Atomics.notify(flags, 0);
+        }
+        const pcm = muted || single ? null : engine.audio(!queue);
+        if (queue && !muted && !single) {
+          queue.write(pcm ?? silence);
+          if (pcm && pcm.length < silence.length)
+            queue.write(silence.subarray(pcm.length));
+        } else if (pcm) postMessage({ pcm }, [pcm.buffer]);
+        const now = performance.now(),
+          err = engine.st(0);
+        if (
+          err ||
+          single ||
+          now - last > 400 ||
+          f === 1 ||
+          f === replay?.frame + 1
+        ) {
+          flush();
+          const drawn = Atomics.load(flags, 1);
+          postMessage({
+            state: {
+              ...engine.status(),
+              drawn,
+              slotStarts,
+              directPeak,
+              progressive,
+              rate:
+                f === 1
+                  ? "…"
+                  : Math.round(((f - lastField) * 1000) / (now - last)),
+              fps: Math.round(((drawn - seq) * 1000) / (now - last)),
+            },
+          });
+          slotStarts = directPeak = 0;
+          last = now;
+          seq = drawn;
+          lastField = f;
+        }
+        if (err) return;
+        // Follow the consumer clock gently, keeping six fields of headroom.
+        const adjust =
+          queue && !muted && now - progress < 150
+            ? Math.max(-3, Math.min(3, (queue.buffered - 4410) / 630))
+            : 0;
+        deadline = Math.max(deadline + 1000 / 60 + adjust, now - 32);
+        const delay = deadline - performance.now();
+        if (delay < 2) tasks.port2.postMessage(0);
+        else setTimeout(pump, delay);
+      } catch (e) {
+        postMessage({ error: e.message });
+      }
+    }
+    pump();
+  } catch (e) {
+    postMessage({ error: String(e.message || e) });
+  }
+};

@@ -1,0 +1,503 @@
+use crate::emit;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+
+pub struct Driver {
+    pub image: Vec<u8>,
+    pub layout: Vec<(u8, bool)>,
+    pub base: usize,
+}
+#[derive(Default)]
+pub struct Program {
+    pub drivers: Vec<Driver>,
+    pub audio_bytes: usize,
+    pub dsp: Vec<crate::dsp::Image>,
+    pub effects: Vec<Vec<u8>>,
+    pub external: Vec<bool>,
+    blocks: Vec<(Vec<u16>, usize)>,
+    variants: HashMap<usize, (u32, usize, u16)>,
+    copies: HashMap<usize, Vec<(usize, usize)>>,
+    entries: Vec<u32>,
+    aliases: Vec<u32>,
+    originals: Vec<u8>,
+    reverse: Vec<Vec<u32>>,
+    pub key: [u8; 32],
+}
+pub const BIOS: usize = 0;
+pub const LOW: usize = 0x80000;
+pub const HIGH: usize = 0x180000;
+pub const END: usize = 0x280000;
+pub const CODE_END: usize = END + 0x80000;
+pub fn code(a: u32) -> Option<usize> {
+    let x = a as usize & 0x07ffffff;
+    Some(match x {
+        0..=0xfffff => x & 0x7ffff,
+        0x200000..=0x2fffff => LOW + (x & 0xfffff),
+        0x5c00000..=0x5c7ffff => END + (x & 0x7ffff),
+        0x6000000..=0x7ffffff => HIGH + (x & 0xfffff),
+        _ => return None,
+    })
+}
+// Some programs install a short routine from a pointer table by copying
+// consecutive longwords into a code slot. Split the destination and the
+// candidate sources at analysis time so a block cannot straddle the slot.
+// Only the already translated, byte-identical routines can be linked.
+fn copy_boundaries(
+    base: usize,
+    words: &[u16],
+    copies: &mut HashMap<usize, Vec<(usize, usize)>>,
+) -> Vec<usize> {
+    let mut cuts = Vec::new();
+    if base >= CODE_END || base & 1 != 0 {
+        return cuts;
+    }
+    let ptr = |at: usize| -> Option<usize> {
+        let raw = ((*words.get(at)? as u32) << 16) | *words.get(at + 1)? as u32;
+        let local = code(raw)?.checked_sub(base)?;
+        (local & 1 == 0 && local / 2 < words.len()).then_some(local / 2)
+    };
+    let literal = |i: usize| -> Option<usize> {
+        let op = words[i];
+        if op >> 12 != 13 {
+            return None;
+        }
+        let slot = ((base + 2 * i) & !3) + 4 + 4 * (op as usize & 255);
+        ptr((slot - base) / 2)
+    };
+    for (i, &load) in words.iter().enumerate() {
+        if load & 0xf00f != 0x5000 || i < 2 || i + 5 >= words.len() {
+            continue;
+        }
+        let store = words[i + 1];
+        if store & 0xf00f != 0x1000 || (load >> 8) & 15 != (store >> 4) & 15 {
+            continue;
+        }
+        let dest = words[i - 1];
+        if dest >> 12 != 13 || dest & 0xf00 != store & 0xf00 {
+            continue;
+        }
+        let Some(dst) = literal(i - 1) else {
+            continue;
+        };
+        let mut count = 1;
+        while count < 16
+            && i + count * 2 + 1 < words.len()
+            && words[i + count * 2] == load | count as u16
+            && words[i + count * 2 + 1] == store | count as u16
+        {
+            count += 1;
+        }
+        if count < 3 {
+            continue;
+        }
+        let length = count * 2;
+        // Look for a PC-relative table base loaded into the source register.
+        let Some(table) = (i.saturating_sub(12)..i - 1)
+            .rev()
+            .filter(|&j| words[j] & 0xff00 == 0xd000 | ((load & 0xf0) << 4))
+            .find_map(literal)
+        else {
+            continue;
+        };
+        let mark = cuts.len();
+        for entry in (table..words.len()).step_by(2).take(64) {
+            let Some(src) = ptr(entry) else {
+                break;
+            };
+            if src + length > words.len() {
+                break;
+            }
+            cuts.extend([src, src + length]);
+        }
+        if cuts.len() - mark < 4 {
+            cuts.truncate(mark);
+            continue;
+        }
+        if dst + length > words.len() {
+            cuts.truncate(mark);
+            continue;
+        }
+        for pair in cuts[mark..].as_chunks::<2>().0 {
+            copies
+                .entry(base + dst * 2)
+                .or_default()
+                .push((base + pair[0] * 2, length * 2));
+        }
+        cuts.extend([dst, dst + length]);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
+}
+#[test]
+fn branch_variant_requires_pointer_and_unchanged_target() {
+    let mut bytes = vec![0xe0, 7, 0x8b, 2, 0, 9, 0, 9, 6, 0, 0, 2];
+    for referenced in [true, false] {
+        if !referenced {
+            bytes[11] = 4;
+        }
+        let mut p = Program::new(&[(HIGH, &bytes)], vec![], &[], &[]);
+        let mut ram = vec![0; CODE_END + 40];
+        ram[HIGH..HIGH + bytes.len()].copy_from_slice(&bytes);
+        let original = p.resolve(HIGH, &ram).unwrap();
+        ram[HIGH + 2] = 0x89;
+        let alt = p.resolve(HIGH, &ram);
+        assert_eq!(alt.is_some(), referenced);
+        assert_ne!(alt, Some(original));
+        ram[HIGH + 3] ^= 1;
+        assert_eq!(p.resolve(HIGH, &ram), None);
+    }
+}
+#[test]
+fn unrolled_copy_uses_only_static_table_entries() {
+    let mut words = vec![9u16; 96];
+    // PC-relative literals at byte 32 and 36 identify the table and slot.
+    words[..10].copy_from_slice(&[
+        0xd207, 0x032e, 0xd407, 0x5020, 0x1400, 0x5021, 0x1401, 0x5022, 0x1402, 9,
+    ]);
+    for (at, addr) in [(16, 48), (18, 80), (24, 112), (26, 144)] {
+        words[at] = 0x600;
+        words[at + 1] = addr;
+    }
+    words[56..62].fill(0x7101);
+    words[72..78].fill(0x7202);
+    assert_eq!(
+        copy_boundaries(HIGH, &words, &mut HashMap::new()),
+        [40, 46, 56, 62, 72, 78]
+    );
+    let bytes: Vec<u8> = words.into_iter().flat_map(u16::to_be_bytes).collect();
+    let mut p = Program::new(&[(HIGH, &bytes)], vec![], &[], &[]);
+    let mut ram = vec![0; CODE_END + 40];
+    ram[HIGH..HIGH + bytes.len()].copy_from_slice(&bytes);
+    let dst = HIGH + 80;
+    for src in [112, 144] {
+        ram[dst..dst + 12].copy_from_slice(&bytes[src..src + 12]);
+        assert_eq!(p.resolve(dst - 2, &ram).unwrap() & 31, 1);
+        assert_eq!(p.resolve(dst, &ram).unwrap() & 31, 6);
+        ram[dst + 11] ^= 1;
+        assert_eq!(p.resolve(dst, &ram), None);
+    }
+}
+impl Program {
+    pub fn new(
+        parts: &[(usize, &[u8])],
+        drivers: Vec<Vec<u8>>,
+        dsp: &[crate::dsp::Image],
+        effects: &[Vec<u8>],
+    ) -> Self {
+        let size = parts
+            .iter()
+            .map(|(base, v)| base + v.len())
+            .max()
+            .unwrap_or(0)
+            .max(CODE_END);
+        let mut p = Self {
+            entries: vec![0; size / 2],
+            aliases: vec![0; CODE_END / 2],
+            originals: vec![0; size + 40],
+            reverse: vec![vec![]; 65536],
+            ..Self::default()
+        };
+        let mut hash = Sha256::new();
+        hash.update(b"orbit-rust-abi-13");
+        p.effects = effects.to_vec();
+        p.external = effects
+            .iter()
+            .map(|bytes| crate::fx::has_external_input(bytes))
+            .collect();
+        hash.update((effects.len() as u32).to_le_bytes());
+        for fx in effects {
+            hash.update(fx)
+        }
+        p.dsp = dsp.to_vec();
+        hash.update((dsp.len() as u32).to_le_bytes());
+        for im in dsp {
+            for n in im {
+                hash.update(n.to_le_bytes())
+            }
+        }
+        for image in drivers {
+            hash.update((image.len() as u32).to_le_bytes());
+            hash.update(&image);
+            let layout = emit::sound_code::plan(&image);
+            let base = p.audio_bytes / 2;
+            p.audio_bytes += image.len() & !1;
+            p.drivers.push(Driver {
+                image,
+                layout,
+                base,
+            });
+        }
+        let mut known = HashMap::new();
+        for &(base, bytes) in parts {
+            hash.update((base as u32).to_le_bytes());
+            hash.update((bytes.len() as u32).to_le_bytes());
+            hash.update(bytes);
+            p.originals[base..base + bytes.len()].copy_from_slice(bytes);
+            let words = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|x| u16::from_be_bytes([x[0], x[1]]))
+                .collect::<Vec<_>>();
+            let targets: HashSet<_> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|v| u32::from_be_bytes(*v))
+                .filter(|addr| addr & 0xd8000001 == 0)
+                .filter_map(code)
+                .filter(|&addr| addr >= base && addr < base + bytes.len())
+                .collect();
+            let boundaries = copy_boundaries(base, &words, &mut p.copies);
+            let mut next = boundaries.into_iter().peekable();
+            let mut at = 0;
+            while at < words.len() {
+                while next.peek().is_some_and(|&i| i <= at) {
+                    next.next();
+                }
+                let (mut n, mut full) = emit::span(&words[at..]);
+                if let Some(&limit) = next.peek() {
+                    if limit < at + n {
+                        n = limit - at;
+                        full = n;
+                    }
+                }
+                let end = (at + full).min(words.len());
+                let seq = &words[at..end];
+                let id = *known.entry(seq.to_vec()).or_insert_with(|| {
+                    let idx = p.blocks.len() as u32;
+                    p.blocks.push((seq.to_vec(), n));
+                    idx
+                });
+                for i in 0..n {
+                    let pos = base / 2 + at + i;
+                    p.entries[pos] = (id << 10) | ((i as u32) << 5) | (end - at - i) as u32;
+                    if at + i + 4 <= words.len() && words[at + i] != 0 && words[at + i] != 65535 {
+                        p.reverse[words[at + i] as usize].push((2 * pos) as u32)
+                    }
+                }
+                // Emit the common variant of a disabled call with a NOP delay
+                // slot. Recognition at link time is still a byte-for-byte check.
+                if end - at >= 2 && seq.last() == Some(&9) && seq[seq.len() - 2] & 0xf0ff == 0x400b
+                {
+                    let mut nop = seq.to_vec();
+                    let slot = nop.len() - 2;
+                    nop[slot] = 9;
+                    let last = nop.len();
+                    let alt = *known.entry(nop.clone()).or_insert_with(|| {
+                        let id = p.blocks.len() as u32;
+                        p.blocks.push((nop, last));
+                        id
+                    });
+                    for i in 0..last {
+                        let pos = base / 2 + at + i;
+                        p.variants.insert(
+                            pos,
+                            (
+                                (alt << 10) | ((i as u32) << 5) | (last - i) as u32,
+                                base + 2 * (end - 2),
+                                9,
+                            ),
+                        );
+                    }
+                }
+                // A pointer to the branch instruction itself permits a
+                // loader to reverse a predicate (e.g. polygon winding).
+                // Compile both senses now. Keep the displacement immutable.
+                let branch = base + 2 * (at + n - 1);
+                if matches!(seq[n - 1] >> 8, 0x89 | 0x8b) && targets.contains(&branch) {
+                    let mut inverse = seq.to_vec();
+                    inverse[n - 1] ^= 0x200;
+                    let patch = inverse[n - 1];
+                    let alt = *known.entry(inverse.clone()).or_insert_with(|| {
+                        let id = p.blocks.len() as u32;
+                        p.blocks.push((inverse, n));
+                        id
+                    });
+                    for i in 0..n {
+                        let pos = base / 2 + at + i;
+                        let entry = (alt << 10) | ((i as u32) << 5) | (n - i) as u32;
+                        p.variants.insert(pos, (entry, branch, patch));
+                    }
+                }
+                at += n;
+            }
+        }
+        p.key = hash.finalize().into();
+        p
+    }
+    pub fn count(&self) -> usize {
+        self.blocks.len()
+    }
+    pub fn compile(&self) -> Vec<u8> {
+        emit::compile(
+            &self
+                .blocks
+                .iter()
+                .map(|(words, n)| (words.as_slice(), *n))
+                .collect::<Vec<_>>(),
+            &self.drivers,
+            self.audio_bytes,
+            &self.dsp,
+            &self.effects,
+        )
+    }
+    // Resolve by exact bytes, also for code copied out of ROM. Never decode
+    // instructions or create a new block here.
+    pub fn resolve(&mut self, pos: usize, ram: &[u8]) -> Option<u32> {
+        let rec = self.entries[pos / 2];
+        let len = (rec & 31) as usize * 2;
+        if len > 0 && self.originals[pos..pos + len] == ram[pos..pos + len] {
+            return Some(rec);
+        }
+        if let Some(&(alt, at, patch)) = self.variants.get(&(pos / 2)) {
+            if pos <= at
+                && at + 2 <= pos + len
+                && self.originals[pos..at] == ram[pos..at]
+                && ram[at..at + 2] == patch.to_be_bytes()
+                && self.originals[at + 2..pos + len] == ram[at + 2..pos + len]
+            {
+                return Some(alt);
+            }
+        }
+        if pos < LOW {
+            return None;
+        }
+        if let Some(templates) = self.copies.get(&pos) {
+            // Select the complete template before checking shorter suffix
+            // aliases. A shared NOP prefix is insufficient to identify it.
+            for &(src, bytes) in templates {
+                let rec = self.entries[src / 2];
+                let size = ((rec & 31) as usize * 2).max(bytes);
+                if rec & 31 != 0 && self.originals[src..src + size] == ram[pos..pos + size] {
+                    return Some(rec);
+                }
+            }
+            return None;
+        }
+        let alias = self.aliases[pos / 2] as usize;
+        if alias != 0 {
+            let rec = self.entries[alias / 2];
+            let n = (rec & 31) as usize * 2;
+            if n != 0 && self.originals[alias..alias + n] == ram[pos..pos + n] {
+                return Some(rec);
+            }
+        }
+        let first = u16::from_be_bytes([ram[pos], ram[pos + 1]]);
+        for &origin in &self.reverse[first as usize] {
+            let a = origin as usize;
+            let rec = self.entries[a / 2];
+            let len = ((rec & 31) as usize * 2).max(8);
+            if self.originals[a..a + len] == ram[pos..pos + len] {
+                self.aliases[pos / 2] = a as u32;
+                return Some(rec);
+            }
+        }
+        None
+    }
+}
+
+// Some BIOS modules are stored as 16-token groups. Decode at analysis
+// time; the address-independent blocks can be linked wherever ROM code
+// subsequently places the exact same bytes.
+pub fn unpack(rom: &[u8]) -> Option<Vec<u8>> {
+    if !rom.starts_with(&[0x10, 1]) {
+        return None;
+    }
+    let mut at = 2;
+    let word = |i: &mut usize| -> Option<usize> {
+        let v = u16::from_be_bytes(rom.get(*i..*i + 2)?.try_into().ok()?);
+        *i += 2;
+        Some(v as usize)
+    };
+    let count = word(&mut at)?;
+    if count > 4096 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let flags = word(&mut at)?;
+        for bit in 0..16 {
+            let code = word(&mut at)?;
+            if flags >> bit & 1 != 0 {
+                out.extend_from_slice(&(code as u16).to_be_bytes());
+                continue;
+            }
+            let (n, dist) = match code >> 12 {
+                0 => (code + 3, 1),
+                1 => {
+                    let n = 17 + *rom.get(at)? as usize;
+                    at += 1;
+                    (n, code & 4095)
+                }
+                x => (x + 1, code & 4095),
+            };
+            if dist == 0 || dist > out.len() || out.len() + n > 0x40000 {
+                return None;
+            }
+            for _ in 0..n {
+                out.push(out[out.len() - dist])
+            }
+        }
+    }
+    Some(out)
+}
+
+// Segmented PRS bit stream. Only used during offline analysis.
+pub fn prs(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    struct Bits<'a> {
+        rest: std::slice::Iter<'a, u8>,
+        flags: u16,
+    }
+    impl Bits<'_> {
+        fn byte(&mut self) -> Option<usize> {
+            self.rest.next().copied().map(usize::from)
+        }
+        fn bit(&mut self) -> Option<usize> {
+            if self.flags == 1 {
+                self.flags = self.byte()? as u16 | 256
+            }
+            let b = self.flags & 1;
+            self.flags >>= 1;
+            Some(b as usize)
+        }
+    }
+    let mut out = Vec::new();
+    let mut stream = Bits {
+        rest: data.iter(),
+        flags: 1,
+    };
+    while out.len() < limit {
+        if stream.bit()? != 0 {
+            out.push(stream.byte()? as u8);
+            continue;
+        }
+        let (n, dist) = if stream.bit()? == 0 {
+            (stream.bit()? * 2 + stream.bit()? + 2, 256 - stream.byte()?)
+        } else {
+            let w = stream.byte()? | (stream.byte()? << 8);
+            if w == 0 {
+                return Some(out);
+            }
+            let n = if w & 7 == 0 {
+                stream.byte()? + 1
+            } else {
+                (w & 7) + 2
+            };
+            (n, 8192 - (w >> 3))
+        };
+        if dist > out.len() {
+            return None;
+        }
+        for _ in 0..n {
+            out.push(out[out.len() - dist])
+        }
+    }
+    Some(out)
+}
+#[test]
+fn prs_overlap() {
+    assert_eq!(prs(&[0x51, 1, 255, 0, 0], 4), Some(vec![1; 4]));
+    assert_eq!(prs(&[0, 1], 5), None);
+}

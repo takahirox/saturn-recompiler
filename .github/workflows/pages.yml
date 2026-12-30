@@ -1,0 +1,66 @@
+name: Test and deploy player
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: player-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Prepare Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --target wasm32-unknown-unknown
+          sh aot/cargo.sh fmt -- --check
+      - name: Build and run self-authored fixtures
+        run: sh aot/test.sh
+      - name: Test static hosting, input recording and offline launch
+        run: |
+          npm install --no-save --ignore-scripts --no-audit --no-fund playwright@1.58.2
+          node aot/tests/browser.mjs
+          node aot/tests/pages.mjs
+      - name: Verify player files
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from aot.site_assets import ASSETS
+          root = Path("dist/aot")
+          assert {p.name for p in root.iterdir()} == set(ASSETS)
+          assert all(p.is_file() and not p.is_symlink() for p in root.iterdir())
+          PY
+      - uses: actions/upload-pages-artifact@v4
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        with:
+          path: dist/aot
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@v5
+      - uses: actions/deploy-pages@v4
+        id: deploy

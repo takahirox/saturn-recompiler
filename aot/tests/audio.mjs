@@ -1,0 +1,82 @@
+import assert from "node:assert/strict";
+import { Pad, PcmQueue } from "../web/engine.mjs";
+import { Meter } from "./signal.mjs";
+const pad = new Pad();
+pad.update(0x800);
+pad.update(0);
+assert.deepEqual([pad.sample(), pad.sample(), pad.sample()], [0x800, 0x800, 0]);
+pad.update(0x840);
+assert.deepEqual(
+  [pad.sample(), pad.sample(), pad.sample()],
+  [0x840, 0x840, 0x840],
+);
+pad.update(0);
+assert.equal(pad.sample(), 0);
+pad.update(0x800);
+pad.update(0, true);
+assert.equal(pad.sample(), 0);
+console.log("PASS: brief Start, held buttons and focus reset");
+const producer = new PcmQueue(),
+  consumer = new PcmQueue(producer.memory);
+const l = new Float32Array(128),
+  r = l.slice();
+const read = (rate = 44100) => consumer.read(l, r, rate);
+const silence = () => assert(!l.some(Boolean) && !r.some(Boolean));
+const pcm = Int16Array.from({ length: 8192 }, (_, i) => (i % 2 ? -i : i + 101));
+producer.state[0] = producer.state[1] = -100;
+producer.write(pcm.subarray(0, 2048));
+read();
+silence();
+assert.equal(consumer.buffered, 1024);
+producer.write(pcm.subarray(2048));
+read();
+assert.equal(l[100], 301 / 32768);
+assert.equal(r[100], -201 / 32768);
+assert.equal(producer.buffered, 4096 - 128);
+for (let i = 0; i < 32; i++) read();
+silence();
+assert.equal(producer.stats().underruns, 1);
+assert.equal(producer.stats().starvedMs, 3);
+assert.equal(producer.buffered, 0);
+for (let i = 0; i < 5; i++) producer.write(pcm);
+assert.equal(producer.stats().overruns, 1);
+assert.equal(producer.buffered, 16384);
+producer.enable(false);
+read();
+silence();
+assert.equal(producer.buffered, 0);
+producer.write(pcm);
+assert.equal(producer.buffered, 0);
+producer.enable(true);
+producer.write(pcm);
+read();
+silence();
+assert.equal(producer.buffered, 4096);
+for (let i = 0; i < 10; i++) read(48000);
+assert(Math.abs(4096 - producer.buffered - 1176) <= 1);
+producer.enable(false);
+producer.enable(true);
+read();
+silence();
+assert.equal(producer.buffered, 0);
+const meter = new Meter(),
+  quiet = new Int16Array(4410 * 2);
+meter.add(quiet);
+for (let i = 0; i < 10; i++) meter.add(pcm);
+meter.add(quiet);
+meter.add(pcm);
+const m = meter.report();
+assert.equal(m.period, 0.0929);
+assert(m.repeat > 0.8);
+assert.equal(m.onset, 0.1);
+assert.equal(m.quiet, 0.1);
+assert.equal(m.samples, 11 * 4096 + 8820);
+assert.equal(m.clipped, 0);
+assert.equal(producer.stats().starvedMs, 3);
+const noise = new Meter();
+noise.add(new Int16Array(44100 * 4));
+assert.equal(noise.report().onset, null);
+assert.equal(noise.report().repeat, 0);
+console.log(
+  "PASS: stereo, cursor wrap, resampling, starvation, overflow, mute, resume and signal checks",
+);

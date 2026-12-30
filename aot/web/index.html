@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#f3f4f6" />
+    <meta name="referrer" content="no-referrer" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>saturn-recompiler · Web player</title>
+    <link rel="manifest" href="./app.webmanifest" />
+    <link rel="icon" href="./mark.svg" />
+    <link rel="stylesheet" href="./app.css" />
+  </head>
+  <body>
+    <header>
+      <h1>saturn-recompiler</h1>
+      <nav>
+        <button id="help">Help</button
+        ><a
+          href="https://github.com/takahirox/saturn-recompiler"
+          target="_blank"
+          rel="noopener"
+          >GitHub</a
+        >
+      </nav>
+    </header>
+    <main>
+      <div class="workspace">
+        <section id="player" aria-label="Saturn">
+          <div class="play-area">
+            <div id="stage">
+              <div class="screen" id="screen" data-filter="s-video">
+                <canvas
+                  tabindex="0"
+                  aria-label="Saturn"
+                  width="320"
+                  height="224"
+                ></canvas>
+                <div id="empty">
+                  <button class="primary" data-picker="disc">
+                    Insert Disc
+                  </button>
+                  <button data-picker="rom">Select BIOS</button>
+                </div>
+              </div>
+            </div>
+            <div id="keys" role="group" aria-label="Controller">
+              <div class="left">
+                <button data-bit="8">L</button>
+                <div id="dpad">
+                  <button data-bit="1000" aria-label="Up">▲</button>
+                  <button data-bit="4000" aria-label="Left">◀</button>
+                  <button data-bit="8000" aria-label="Right">▶</button>
+                  <button data-bit="2000" aria-label="Down">▼</button>
+                </div>
+              </div>
+              <button data-bit="800">Start</button>
+              <div class="right">
+                <button data-bit="80">R</button>
+                <div class="face">
+                  <button data-bit="40">X</button
+                  ><button data-bit="20">Y</button
+                  ><button data-bit="10">Z</button>
+                  <button data-bit="400">A</button
+                  ><button data-bit="100">B</button
+                  ><button data-bit="200">C</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="toolbar">
+            <button id="launch" class="primary" disabled>Play</button>
+            <button id="pause" class="primary" hidden disabled>Pause</button>
+            <button id="more">More</button>
+            <div class="sound">
+              <button id="mute" aria-label="Mute" aria-pressed="false">
+                <svg
+                  viewBox="0 0 24 24"
+                  width="20"
+                  height="20"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M11 4 6 9H3v6h3l5 5Z" />
+                  <path class="waves" d="M15 9q3 3 0 6M18 6q6 6 0 12" />
+                  <path class="silent" d="m16 9 6 6m0-6-6 6" />
+                </svg>
+              </button>
+              <input
+                type="range"
+                min="0"
+                max="100"
+                value="100"
+                id="volume"
+                aria-label="Volume"
+              /><output for="volume" id="level">100%</output>
+            </div>
+            <button id="fullscreen" aria-label="Fullscreen" title="Fullscreen">
+              <svg
+                viewBox="0 0 24 24"
+                width="20"
+                height="20"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+              >
+                <path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6" />
+              </svg>
+            </button>
+            <button id="restart" disabled>Reset</button>
+            <button id="states" disabled>Save state</button>
+            <label class="filter"
+              ><span>Display filter</span>
+              <select id="display-filter">
+                <option value="clean">Clean</option>
+                <option value="composite">CRT Composite</option>
+                <option selected value="s-video">CRT S-Video</option>
+                <option value="rgb">CRT RGB</option>
+              </select></label
+            >
+            <output id="fps"></output>
+          </div>
+          <p id="status" role="status"></p>
+        </section>
+        <aside>
+          <section id="disc-drop">
+            <h2>Disc</h2>
+            <p id="disc-name">No disc selected.</p>
+            <div class="actions">
+              <button data-picker="disc">Insert</button
+              ><button id="disc-clear" disabled>Clear</button>
+            </div>
+            <input
+              hidden
+              id="disc"
+              type="file"
+              multiple
+              accept=".bin,.chd,.iso,.cue"
+            />
+          </section>
+          <section id="rom-drop">
+            <h2>BIOS</h2>
+            <p id="rom-name">No BIOS selected.</p>
+            <div class="actions">
+              <button data-picker="rom">Insert</button
+              ><button id="rom-clear" disabled>Clear</button>
+            </div>
+            <input hidden id="rom" type="file" accept=".bin,.rom" />
+          </section>
+          <section>
+            <h2>Recompiler</h2>
+            <p id="cache">
+              Compiles to WebAssembly and caches the result in this browser.
+            </p>
+            <button id="clear">Clear cache</button>
+          </section>
+        </aside>
+      </div>
+      <section class="tools">
+        <div class="actions">
+          <button id="debug" aria-expanded="false">Debug</button>
+          <button id="advanced" aria-expanded="false">Advanced</button>
+          <label
+            ><input id="progressive" type="checkbox" checked /><span
+              >Reduce interlacing</span
+            ></label
+          >
+          <small>Rust / Wasm · 0.6.0</small>
+        </div>
+        <div id="diagnostics" hidden>
+          <button id="step" disabled>Advance field</button>
+          <pre id="stats"></pre>
+        </div>
+        <div id="storage" hidden>
+          <h2>Internal backup RAM</h2>
+          <label
+            ><input id="persist" type="checkbox" checked /><span
+              >Save in this browser from the next launch</span
+            ></label
+          >
+          <p id="saving">Shared by all discs. Use one tab at a time.</p>
+          <div class="actions">
+            <button id="export">Export</button
+            ><button id="import">Import</button
+            ><input id="ram" type="file" hidden /><button id="erase">
+              Clear memory
+            </button>
+          </div>
+          <p id="backup-notice" role="status"></p>
+        </div>
+      </section>
+      <dialog id="manual">
+        <form method="dialog">
+          <h2>Help</h2>
+          <button>Close</button>
+        </form>
+        <h3>Getting started</h3>
+        <p>
+          Select a disc and a Japanese 512 KiB BIOS, then press Play. Use a CHD,
+          ISO, single BIN or a CUE with all its BIN tracks. Homebrew tests can
+          run without a BIOS.
+        </p>
+        <p>
+          Use touch, a standard gamepad or arrow keys. Enter starts. Z X C map
+          to A B C, A S D to X Y Z and Q W to L R.
+        </p>
+        <h3>Local data</h3>
+        <p>
+          Disc and BIOS files stay on your device. Optional library copies use
+          browser storage for this site. Keep the originals and export saves
+          before clearing site data.
+        </p>
+        <p>
+          This experimental player stops at unknown SH-2 code. Disc swapping,
+          cartridges and standalone BIOS boot are unavailable.
+        </p>
+        <p id="offline"></p>
+        <p>
+          <a href="./THIRD-PARTY.txt" target="_blank" rel="noopener"
+            >Third-party notices</a
+          >
+        </p>
+      </dialog>
+      <dialog id="library">
+        <form method="dialog">
+          <h2 id="library-title"></h2>
+          <button>Close</button>
+        </form>
+        <p id="format"></p>
+        <button class="primary" id="open-file">Open local file…</button>
+        <label
+          ><input id="remember" type="checkbox" /><span
+            >Keep a local copy in this browser for this site</span
+          ></label
+        >
+        <ul id="copies"></ul>
+        <p id="library-note" role="status"></p>
+      </dialog>
+      <dialog id="settings">
+        <form method="dialog">
+          <h2>Player settings</h2>
+          <button>Close</button>
+        </form>
+        <label
+          ><span>Touch controls</span
+          ><select id="touch">
+            <option value="auto">Auto</option>
+            <option value="on">Always</option>
+            <option value="off">Off</option>
+          </select></label
+        >
+        <label
+          ><input id="second" type="checkbox" /><span
+            >Connect second pad on next launch</span
+          ></label
+        >
+        <p>
+          Player 2 uses I K J L for directions, U O P for A B C and right Shift
+          for Start.
+        </p>
+        <label
+          ><input id="autoPause" type="checkbox" checked /><span
+            >Pause in background</span
+          ></label
+        >
+        <button id="enable-audio">Enable audio</button>
+      </dialog>
+      <dialog id="slots">
+        <form method="dialog">
+          <h2>Save state</h2>
+          <button>Close</button>
+        </form>
+        <p>
+          Saves initial backup RAM and input history locally. Loading replays
+          from boot and takes time. Restored sessions keep existing backup RAM
+          untouched.
+        </p>
+        <div id="slot-list"></div>
+        <p id="slot-info" role="status"></p>
+      </dialog>
+    </main>
+    <script type="module" src="./app.mjs"></script>
+  </body>
+</html>

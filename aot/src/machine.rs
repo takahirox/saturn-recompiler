@@ -1,0 +1,1384 @@
+use crate::{disc::*, emit::*, program::*};
+pub const VIDEO: usize = END;
+pub const VDP2: usize = VIDEO + 0x100000;
+pub const CRAM: usize = VDP2 + 0x80000;
+pub const VREG: usize = CRAM + 4096;
+const V1REG: usize = VREG + 512;
+pub const SOUND: usize = V1REG + 512;
+const SCU: usize = SOUND + 0x81000;
+const SMPC: usize = SCU + 512;
+pub const BUP: usize = SMPC + 256;
+const IO: usize = BUP + 65536;
+const CD: usize = IO + 1024;
+// SH7604 §8.4.8. Each SH-2 exposes its own 4 KiB cache data array.
+// This covers direct accesses (including on-chip work RAM in two-way
+// mode). Ordinary RAM accesses still bypass tags and cache replacement.
+const CACHE: usize = CD + 512;
+const TOTAL: usize = CACHE + 2 * 4096;
+pub const VIDEO_BYTES: usize = V1REG + 512 - VIDEO;
+#[derive(Default, Clone)]
+#[repr(C)]
+pub struct Cpu {
+    pub r: [u32; 24],
+    pub budget: i32,
+    pub asleep: bool,
+    pub count: u64,
+}
+impl Cpu {
+    pub fn pc(&self) -> u32 {
+        self.r[PC as usize]
+    }
+}
+pub struct Machine {
+    pub dsp: crate::dsp::Dsp,
+    pub revision: u32,
+    pub audio: crate::sound::Audio,
+    pub driver: usize,
+    pub sound: bool,
+    pub fault68: u32,
+    pub watch: u32,
+    pub done: [u32; 3],
+    pub draw_wait: u32,
+    plots: PlotBuffers,
+    pub dma: bool,
+    pub nmi: bool,
+    pub irq: u32,
+    pub boot: Option<Image>,
+    pub disc: Disc,
+    pub p: Program,
+    pub ram: Vec<u8>,
+    pub cpus: [Cpu; 3],
+    pub active: usize,
+    pub slave: bool,
+    pub error: u32,
+    pub line: u32,
+    pub field: u32,
+    pub pad: u32,
+    pub second_pad: bool,
+    pub last_read: u32,
+    pub last_write: u32,
+    pub last_cmd: u32,
+    pub cmds: u32,
+    pub output: Vec<u8>,
+    pub drive: crate::cd::Drive,
+    pub trace: [u32; 128],
+    pub ti: usize,
+    pub tracing: bool,
+}
+// A manual plot can be followed immediately by another command list.
+// Preserve the source for the most recent completed plot until the game
+// asks to display it. Neither copy is mapped into guest address space.
+#[derive(Default)]
+struct PlotBuffers {
+    pending: Vec<u8>,
+    shown: Vec<u8>,
+}
+impl PlotBuffers {
+    fn plot(&mut self, source: &[u8]) {
+        self.pending.resize(VIDEO_BYTES, 0);
+        self.pending[..0x80000].copy_from_slice(&source[..0x80000]);
+    }
+    fn exchange(&mut self) {
+        if !self.pending.is_empty() {
+            std::mem::swap(&mut self.pending, &mut self.shown);
+            self.pending.clear();
+        } else {
+            self.shown.clear();
+        }
+    }
+}
+impl Machine {
+    pub fn plot_ptr(&self) -> *const u8 {
+        if self.plots.shown.is_empty() {
+            self.ram[VIDEO..].as_ptr()
+        } else {
+            self.plots.shown.as_ptr()
+        }
+    }
+    pub fn video_ptr(&mut self) -> *const u8 {
+        if self.plots.shown.is_empty() {
+            return self.ram[VIDEO..].as_ptr();
+        }
+        let frame = &mut self.plots.shown;
+        frame[0x80000..].copy_from_slice(&self.ram[VIDEO + 0x80000..VIDEO + VIDEO_BYTES]);
+        frame.as_ptr()
+    }
+}
+fn get(b: &[u8], i: usize, s: u32) -> u32 {
+    match s {
+        1 => b[i] as i8 as u32,
+        2 => i16::from_be_bytes([b[i], b[i + 1]]) as u32,
+        _ => be(&b[i..]),
+    }
+}
+fn set(b: &mut [u8], i: usize, v: u32, s: u32) {
+    b[i..i + s as usize].copy_from_slice(&v.to_be_bytes()[4 - s as usize..]);
+}
+// PRS has no magic number. Alongside the common vector-table layout,
+// inspect a bounded expansion for a cluster of SH-2 function boundaries.
+// Require both prologues and returns to reject compressed graphics.
+fn prs_code_probe(bytes: &[u8], declared: bool) -> Option<Vec<u8>> {
+    let vector_header = bytes.len() >= 3 && bytes[0] & 15 == 15 && bytes[1] == 6 && bytes[2] < 16;
+    let probe = prs(bytes, 1024)?;
+    if probe.len() < 1024 {
+        return None;
+    }
+    if declared || vector_header {
+        return Some(probe);
+    }
+    let mut setup = 0;
+    let mut returns = 0;
+    for pair in probe.as_chunks::<2>().0 {
+        match u16::from_be_bytes(*pair) {
+            0x4f22 | 0x4f26 | 0x2fe6 | 0x6ef3 | 0x2f86 | 0x6ef6 => setup += 1,
+            0x000b => returns += 1,
+            _ => (),
+        }
+    }
+    if setup >= 5 && returns >= 2 {
+        return Some(probe);
+    }
+    None
+}
+
+#[test]
+fn compressed_code_without_vector_header() {
+    // Literal groups followed by a PRS terminator.
+    let literal = |group: [u8; 8]| {
+        let mut bytes = vec![];
+        for _ in 0..128 {
+            bytes.push(255);
+            bytes.extend(group);
+        }
+        bytes.extend([2, 0, 0]);
+        bytes
+    };
+    assert!(prs_code_probe(&literal([0x4f, 0x22, 0x4f, 0x26, 0, 11, 0, 9]), false).is_some());
+    assert!(prs_code_probe(&literal([0, 11, 0, 11, 0, 11, 0, 11]), false).is_none());
+}
+/// Loader output is considered for linking only during an isolated, input-free
+/// boot pass. Never map an unknown instruction in the running player.
+#[derive(Default)]
+pub struct BootUnits {
+    code: Vec<Vec<u8>>,
+    drivers: Vec<Vec<u8>>,
+    dsp: Vec<crate::dsp::Image>,
+    effects: Vec<Vec<u8>>,
+}
+impl BootUnits {
+    fn code_segment(region: &[u8], pc: usize) -> Option<Vec<u8>> {
+        // Require a page with several plausible SH-2 routines. Do not accept
+        // short patches or a single unknown branch as an executable module.
+        let page = pc & !4095;
+        let header = region.get(page..page + 4096)?;
+        let score = header
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes)
+            .filter(|n| matches!(n, 0x4f22 | 0x4f26 | 0x2fe6 | 0x000b))
+            .count();
+        if score < 6 || pc & 1 != 0 {
+            return None;
+        }
+        let mut start = page;
+        while start > (page & !65535) && region[start - 4096..start].iter().any(|&v| v != 0) {
+            start -= 4096
+        }
+        let mut end = page + 4096;
+        while end < region.len().min(start + 0x60000)
+            && region[end..end + 4096].iter().any(|&v| v != 0)
+        {
+            end += 4096
+        }
+        Some(region[start..end].to_vec())
+    }
+    pub fn collect_effects(&mut self, m: &Machine) -> usize {
+        let fx = crate::fx::image(&m.ram);
+        if m.boot.is_none()
+            && self.effects.len() < 6
+            && fx.as_chunks::<8>().0.iter().any(|step| step[4] & 16 != 0)
+            && !self.effects.iter().any(|p| p == fx)
+        {
+            self.effects.push(fx.to_vec());
+        }
+        self.effects.len()
+    }
+    pub fn collect(&mut self, m: &Machine) -> bool {
+        let mut changed = self.collect_sh2(m);
+        self.collect_effects(m);
+        changed |= self.effects.iter().any(|v| !m.p.effects.contains(v));
+        for image in &m.dsp.unknown {
+            if self.dsp.len() < 8 && !self.dsp.contains(image) {
+                self.dsp.push(*image);
+                changed = true;
+            }
+        }
+        if m.boot.is_none() && m.fault68 == 1 && self.drivers.len() < 2 {
+            let sound = &m.ram[SOUND..SOUND + 0x10000];
+            let pc = be(&sound[4..]) as usize;
+            if (0x100..0xfff0).contains(&pc)
+                && pc & 1 == 0
+                && (1024..=0x80000).contains(&be(sound))
+                && (pc >= 0x1000 || changed)
+                && !self
+                    .drivers
+                    .iter()
+                    .any(|d| d[pc..pc + 16] == sound[pc..pc + 16] && d[4..8] == sound[4..8])
+            {
+                self.drivers.push(sound.to_vec());
+                changed = true;
+            }
+        }
+        changed
+    }
+    fn collect_sh2(&mut self, m: &Machine) -> bool {
+        if m.error != 2 || m.active > 1 || m.boot.is_some() || self.code.len() >= 3 {
+            return false;
+        }
+        let Some(pos) = code(m.cpus[m.active].pc()) else {
+            return false;
+        };
+        if !(LOW..END).contains(&pos) {
+            return false;
+        }
+        let base = if pos >= HIGH { HIGH } else { LOW };
+        let Some(unit) = Self::code_segment(&m.ram[base..base + 0x100000], pos - base) else {
+            return false;
+        };
+        if self.code.contains(&unit) {
+            return false;
+        }
+        self.code.push(unit);
+        true
+    }
+}
+
+impl Machine {
+    pub fn new(disc: Disc, bios: &[u8], mode: u32) -> Result<Self, &'static str> {
+        Self::with_units(disc, bios, mode, &BootUnits::default())
+    }
+    pub fn with_units(
+        mut disc: Disc,
+        bios: &[u8],
+        mode: u32,
+        units: &BootUnits,
+    ) -> Result<Self, &'static str> {
+        let reset = mode != 0;
+        let img = disc.boot()?;
+        let total = img
+            .files
+            .iter()
+            .map(|f| f.1.saturating_add(f.2.div_ceil(2048)))
+            .max()
+            .unwrap_or(0)
+            .min(450000);
+        let base = code(img.load)
+            .filter(|a| *a >= LOW && a + img.main.len() <= END)
+            .ok_or("load")?;
+        if (!bios.is_empty() && bios.len() != 524288) || (reset && bios.is_empty()) {
+            return Err("BIOS");
+        }
+        let mut ram = vec![0; TOTAL + 8];
+        ram[..bios.len()].copy_from_slice(bios);
+        let resident = if bios.len() == 524288 {
+            &bios[0x600..0x1800]
+        } else {
+            &[]
+        };
+        let mut drivers = vec![];
+        for (name, at, n) in &img.files {
+            let name = name.to_ascii_uppercase();
+            if !(512..=131072).contains(n)
+                || !["SOUND", "SDDR", "SND", "DRV", "68K", ".TSK", ".M68"]
+                    .iter()
+                    .any(|s| name.contains(s))
+            {
+                continue;
+            }
+            if let Ok(bytes) = disc.region(*at, *n) {
+                let sp = be(&bytes);
+                let pc = be(&bytes[4..]);
+                if (4096..=0x80000).contains(&sp) && pc >= 0x100 && pc < *n && pc & 1 == 0 {
+                    drivers.push(bytes);
+                    break;
+                }
+            }
+        }
+        // Large resource archives may hold a sector-aligned 68k program.
+        // Inspect a bounded prefix for a plausible stack, reset and exception table.
+        if drivers.is_empty() {
+            for (_, at, _) in img
+                .files
+                .iter()
+                .filter(|(name, _, n)| *n > 1048576 && name.to_ascii_uppercase().ends_with(".DAT"))
+                .take(4)
+            {
+                if let Ok(prefix) = disc.region(*at, 1024 * 1024) {
+                    if let Some(data) =
+                        prefix
+                            .as_chunks::<2048>()
+                            .0
+                            .iter()
+                            .enumerate()
+                            .find_map(|(i, sector)| {
+                                let sp = be(sector);
+                                let pc = be(&sector[4..]) as usize;
+                                let bytes = &prefix[i * 2048..];
+                                if (4096..=65536).contains(&sp)
+                                    && sp & 1 == 0
+                                    && (256..32768).contains(&pc)
+                                    && pc & 1 == 0
+                                    && (2..8).all(|j| (256..32768).contains(&be(&bytes[j * 4..])))
+                                    && bytes.get(pc..pc + 4) == Some(&[0x46, 0xfc, 0x27, 0])
+                                {
+                                    Some(&bytes[..bytes.len().min(sp as usize)])
+                                } else {
+                                    None
+                                }
+                            })
+                    {
+                        drivers.push(data.to_vec());
+                    }
+                }
+                if !drivers.is_empty() {
+                    break;
+                }
+            }
+        }
+        let mut parts = vec![
+            (BIOS, bios),
+            (HIGH, resident),
+            (HIGH + 0x2000, &img.ip),
+            (base, &img.main),
+        ];
+        let mut unpacked = vec![];
+        for off in (0..bios.len()).step_by(16) {
+            if bios[off..].starts_with(&[16, 1]) {
+                if let Some(v) = unpack(&bios[off..]) {
+                    if v.len() >= 256 && unpacked.len() < 8 {
+                        unpacked.push(v)
+                    }
+                }
+            }
+        }
+        // Rank possible overlay files by SH-2 prologues, returns and delay slots.
+        let mut candidates = vec![];
+        // Some archives store independent, sector-aligned modules prefixed by
+        // an 8.3 name. Admit only slices with a plausible SH-2 entry sequence.
+        let mut archives = img
+            .files
+            .iter()
+            .filter(|(name, _, n)| *n > 1048576 && name.to_ascii_uppercase().ends_with(".BIN"))
+            .collect::<Vec<_>>();
+        archives.sort_by_key(|f| f.1);
+        for (_, at, n) in archives.into_iter().take(8) {
+            let mut previous: Option<usize> = None;
+            let mut scanned = 0;
+            for i in (0..(*n / 2048).min(4096)).step_by(512) {
+                let size = (*n - i * 2048).min(1048576);
+                let Some(lba) = at.checked_add(i) else { break };
+                let Ok(data) = disc.region(lba, size) else {
+                    break;
+                };
+                for (j, sector) in data.as_chunks::<2048>().0.iter().enumerate() {
+                    if !sector[..12]
+                        .windows(4)
+                        .any(|s| s == b".BIN" || s == b".PRG" || s == b".OVL")
+                    {
+                        continue;
+                    }
+                    if !sector[12..76].as_chunks::<2>().0.iter().any(|s| {
+                        matches!(
+                            u16::from_be_bytes([s[0], s[1]]),
+                            0x4f22 | 0x2fe6 | 0x402b | 0x2f86
+                        )
+                    }) {
+                        continue;
+                    }
+                    let delta = i + j as u32;
+                    let Some(start) = at.checked_add(delta) else {
+                        continue;
+                    };
+                    if let Some(index) = previous {
+                        let (_, base, len, _): &mut (usize, u32, u32, bool) =
+                            &mut candidates[index];
+                        *len = (*len).min((start - *base) * 2048);
+                    }
+                    previous = Some(candidates.len());
+                    candidates.push((4800, start, (*n - delta * 2048).min(131072), false));
+                    scanned += 1
+                }
+                if scanned >= 24 || i == 0 && scanned == 0 {
+                    break;
+                }
+            }
+        }
+        for (name, at, n) in img
+            .files
+            .iter()
+            .skip(1)
+            .filter(|(name, _, n)| {
+                let name = name.to_ascii_uppercase();
+                (64..=0x100000).contains(n)
+                    && [
+                        ".SUB", ".OBJ", ".BIN", ".PRG", ".EXE", ".OVL", ".O", ".ABS", ".X", ".DAT",
+                        ".PRS",
+                    ]
+                    .iter()
+                    .any(|e| name.ends_with(e))
+            })
+            .take(1536)
+        {
+            if let Ok(head) = disc.region(*at, (*n).min(2048)) {
+                let packed = prs_code_probe(&head, name.to_ascii_uppercase().ends_with(".PRS"));
+                let head = packed.as_deref().unwrap_or(&head);
+                let score = head
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|x| u16::from_be_bytes([x[0], x[1]]))
+                    .map(|op| match op {
+                        0x4f22 | 0x4f26 | 0x2fe6 | 0x6ef3 | 0x2f86 | 0x6ef6 => 5,
+                        0x000b | 0x0009 => 1,
+                        _ => 0,
+                    })
+                    .sum::<usize>();
+                let jump = head.starts_with(&[0xd0, 1, 0x40, 0x2b])
+                    || head.starts_with(&[0x2f, 0x86, 0x2f]);
+                let vectors = head
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .take(16)
+                    .filter(|s| s[0] == 6 && s[1] < 16 && s[3] & 1 == 0)
+                    .count();
+                let table = head.starts_with(&[0xd0, 1, 0x40, 0x2b, 0, 9]);
+                let score = score
+                    + if jump { 350 } else { 0 }
+                    + if *n < 65536 && score > 20 { 180 } else { 0 }
+                    + if table && *n < 65536 { 1800 } else { 0 }
+                    + if vectors >= 3 { 1000 } else { 0 };
+
+                if score >= 44 || name.to_ascii_uppercase().ends_with(".SUB") {
+                    let rank = if table {
+                        5000 + if *n <= 40960 { 1000 } else { 0 }
+                    } else {
+                        score
+                    };
+                    candidates.push((rank, *at, *n, packed.is_some()))
+                }
+            }
+        }
+        candidates.sort_by_key(|v| std::cmp::Reverse(v.0));
+        let mut budget = 3 * 1024 * 1024;
+        for (_, at, n, packed) in candidates {
+            if n > budget {
+                continue;
+            }
+            if let Ok(bytes) = disc.region(at, n) {
+                let bytes = if packed {
+                    let Some(raw) = prs(&bytes, 1048576) else {
+                        continue;
+                    };
+                    raw
+                } else {
+                    bytes
+                };
+                if bytes.len() > budget as usize || unpacked.contains(&bytes) {
+                    continue;
+                }
+                budget -= bytes.len() as u32;
+                unpacked.push(bytes)
+            }
+        }
+        // Locate embedded 68k vector tables within program files too.
+        for b in std::iter::once(&img.main).chain(unpacked.iter()) {
+            if drivers.len() >= 4 {
+                break;
+            }
+            for (i, first) in b.windows(8).enumerate().step_by(2) {
+                if first[..4] != [0, 0, 0xa0, 0] || first[4..] != [0, 0, 0x10, 0] {
+                    continue;
+                }
+                let data = &b[i..b.len().min(i + 32768)];
+                if data.len() >= 4200
+                    && data[4096..4100] == [0x46, 0xfc, 0x27, 0]
+                    && !drivers
+                        .iter()
+                        .any(|d| d.len() > 4200 && d[4096..4200] == data[4096..4200])
+                {
+                    drivers.push(data.to_vec());
+                    break;
+                }
+            }
+        }
+        drivers.splice(0..0, units.drivers.iter().rev().cloned());
+        let mut temp = CODE_END;
+        for v in unpacked.iter().chain(&units.code) {
+            parts.push((temp, v.as_slice()));
+            temp += (v.len() + 1) & !1
+        }
+        let mut banks = vec![];
+        for (_, start, n) in img
+            .files
+            .iter()
+            .filter(|(name, _, n)| {
+                let name = name.to_ascii_uppercase();
+                *n >= 1088
+                    && [".CRT", ".EXB", ".DSP"]
+                        .iter()
+                        .any(|ext| name.ends_with(ext))
+            })
+            .take(48)
+        {
+            if let Ok(data) = disc.region(*start, (*n).min(2048)) {
+                if let Some(bank) = crate::fx::bank(&data) {
+                    if !banks.iter().any(|v: &Vec<u8>| v == bank) {
+                        banks.push(bank.to_vec());
+                    }
+                }
+            }
+        }
+        let effects = crate::fx::with_banks(&units.effects, banks);
+        let p = Program::new(&parts, drivers, &units.dsp, &effects);
+        let mut cpus = std::array::from_fn(|_| Cpu::default());
+        let r = &mut cpus[0].r;
+        r[SR as usize] = 0xf0;
+        if reset {
+            r[PC as usize] = be(bios);
+            r[15] = be(&bios[4..]);
+        } else {
+            ram[HIGH + 0x2000..HIGH + 0x2000 + img.ip.len()].copy_from_slice(&img.ip);
+            ram[base..base + img.main.len()].copy_from_slice(&img.main);
+            r[PC as usize] = if img.ip.len() > 0xe21 && img.ip[0xe00..0xe20].iter().all(|x| *x == 0)
+            {
+                0x06002e20
+            } else {
+                0x06002e00
+            };
+            r[15] = be(&img.ip[232..]);
+            if r[15] == 0 {
+                r[15] = 0x6002000
+            }
+            r[VBR as usize] = 0x6000000;
+            set(&mut ram, VREG, 0x8000, 2);
+            set(&mut ram, SCU + 0xa0, 0xbfff, 4);
+        }
+        for i in (BUP..BUP + 65536).step_by(2) {
+            ram[i] = 255
+        }
+        for (i, &x) in b"BackUpRam Format".iter().cycle().take(64).enumerate() {
+            ram[BUP + i * 2 + 1] = x
+        }
+        ram[SMPC + 0x75] = 1;
+        ram[SMPC + 0x21] = 0x80;
+        ram[SMPC + 0x7d] = 0x10;
+        for (i, v) in [0xffff, 0xffff, 0, 0].iter().enumerate() {
+            set(&mut ram, CD + 8 + 4 * i, *v, 2)
+        }
+        for (i, v) in [0x0043, 0x4442, 0x4c4f, 0x434b].iter().enumerate() {
+            set(&mut ram, CD + 0x18 + 4 * i, *v, 2)
+        }
+        let mut drive = crate::cd::Drive::new(total);
+        drive.set_tracks(std::mem::take(&mut disc.tracks));
+        Ok(Self {
+            dsp: Default::default(),
+            revision: 0,
+            driver: 0,
+            done: [0; 3],
+            audio: Default::default(),
+            sound: false,
+            fault68: 0,
+            watch: 0,
+            draw_wait: 0,
+            plots: PlotBuffers::default(),
+            dma: false,
+            nmi: false,
+            irq: 0,
+            boot: if mode == 1 { Some(img) } else { None },
+            disc,
+            p,
+            ram,
+            cpus,
+            active: 0,
+            slave: false,
+            error: 0,
+            field: 0,
+            line: 0,
+            pad: 0,
+            second_pad: false,
+            last_read: 0,
+            last_write: 0,
+            last_cmd: 0,
+            cmds: 0,
+            output: vec![],
+            drive,
+            trace: [0; 128],
+            ti: 0,
+            tracing: false,
+        })
+    }
+    fn offset(&self, a: u32) -> Option<usize> {
+        if self.active < 2 && (0xc0000000..0xc0001000).contains(&a) {
+            return Some(CACHE + self.active * 4096 + (a as usize & 4095));
+        }
+        if (0x40000000..0xfffffe00).contains(&a) {
+            return None;
+        }
+        if a >= 0xfffffe00 {
+            return Some(IO + self.active * 512 + (a as usize & 511));
+        }
+        let x = a as usize & 0x7ffffff;
+        Some(match x {
+            0x100000..=0x17ffff => SMPC + (x & 127),
+            0x180000..=0x1fffff => BUP + (x & 65535),
+            0x5800000..=0x58fffff => CD + (x & 255),
+            0x5a00000..=0x5afffff => SOUND + (x & 0x7ffff),
+            0x5b00000..=0x5bfffff => SOUND + 0x80000 + (x & 0xfff),
+            0x5c00000..=0x5c7ffff => VIDEO + (x & 0x7ffff),
+            0x5c80000..=0x5cfffff => VIDEO + 0x80000 + (x & 0x3ffff),
+            0x5d00000..=0x5dfffff => V1REG + (x & 31),
+            0x5e00000..=0x5efffff => VDP2 + (x & 0x7ffff),
+            0x5f00000..=0x5f7ffff => CRAM + (x & 4095),
+            0x5f80000..=0x5fdffff => VREG + (x & 511),
+            0x5fe0000..=0x5feffff => SCU + (x & 255),
+            _ => return code(a),
+        })
+    }
+    fn visible(&self) -> u32 {
+        [224, 240, 256, 224][self.ram[VREG + 1] as usize >> 4 & 3]
+    }
+    pub fn read(&mut self, a: u32, s: u32) -> u32 {
+        let Some(o) = self.offset(a) else {
+            return 0xffffffff;
+        };
+        if o >= CACHE {
+            if (a & 4095) + s > 4096 {
+                return u32::MAX;
+            }
+            return get(&self.ram, o, s);
+        }
+        if self.active == 3 {
+            if o == CD || o == CD + 128 {
+                return self.drive.data(s);
+            }
+            return get(&self.ram, o, s);
+        }
+        // The B-bus fetches at most 16 bits per SCSP transfer. A polling
+        // loop must spend this time while the sound processor keeps running.
+        if self.active < 2 && !self.dma && (SOUND..SCU).contains(&o) {
+            self.cpus[self.active].budget -= if s == 4 { 48 } else { 24 };
+        }
+        if s == 4 {
+            if o == SCU + 128 {
+                return self.dsp.status();
+            }
+            if o == SCU + 140 {
+                return *self.dsp.data();
+            }
+        }
+        if a == 0xfffffe04 {
+            return 0x84;
+        }
+        if matches!(a, 0xfffffe12 | 0xfffffe13) {
+            let cpu = &self.cpus[self.active];
+            let div = [8, 32, 128, 1][self.ram[IO + self.active * 512 + 0x16] as usize & 3];
+            let ticks = ((self.field as u64 * 263 + self.line as u64) * 1700
+                + 1700u64.saturating_sub(cpu.budget.max(0) as u64))
+                / div;
+            set(&mut self.ram, o - (a as usize & 1), ticks as u32, 2);
+        }
+        if o >= VREG {
+            self.last_read = a
+        }
+        if (CD..CD + 256).contains(&o) {
+            match o - CD {
+                0 | 0x80 => return self.drive.data(s),
+                8 => return self.drive.hirq as i16 as u32,
+                0x18 | 0x1c | 0x20 | 0x24 => {
+                    return self.drive.regs[(o - CD - 24) / 4] as i16 as u32
+                }
+                _ => (),
+            }
+        }
+        match o {
+            x if x & !1 == VREG + 4 => {
+                let v = if self.line >= self.visible() { 8 } else { 0 }
+                    | ((self.field & 1) << 1)
+                    | if self.cpus[self.active].budget < 300 {
+                        4
+                    } else {
+                        0
+                    };
+                set(&mut self.ram, o & !1, v, 2)
+            }
+            x if x & !1 == VREG + 10 => set(&mut self.ram, o & !1, self.line, 2),
+            x if x == VREG + 8 => set(
+                &mut self.ram,
+                o,
+                (self.cpus[self.active].budget as u32) & 0x3ff,
+                2,
+            ),
+            x if x & !1 == V1REG + 16 => set(&mut self.ram, o & !1, 3, 2),
+            _ => (),
+        }
+        get(&self.ram, o, s)
+    }
+    pub fn write(&mut self, a: u32, v: u32, s: u32) {
+        match a & 0x7ffffff {
+            0x1000000..=0x17fffff => {
+                self.ram[IO + 512 + 17] |= 128;
+                let tick = get(&self.ram, IO + 512 + 18, 2);
+                set(&mut self.ram, IO + 512 + 24, tick, 2);
+                return;
+            }
+            0x1800000..=0x1ffffff => {
+                self.ram[IO + 17] |= 128;
+                let tick = get(&self.ram, IO + 18, 2);
+                set(&mut self.ram, IO + 24, tick, 2);
+                return;
+            }
+            _ => (),
+        }
+        let Some(o) = self.offset(a) else { return };
+        if o >= CACHE {
+            if (a & 4095) + s > 4096 {
+                return;
+            }
+            set(&mut self.ram, o, v, s);
+            return;
+        }
+        if self.active == 3 {
+            if (LOW..SCU).contains(&o) {
+                set(&mut self.ram, o, v, s)
+            }
+            return;
+        }
+        if o < LOW {
+            return;
+        }
+        // Only byte accesses to the odd SMPC port addresses can issue commands.
+        if (SMPC..BUP).contains(&o) && (s != 1 || o & 1 == 0) {
+            return;
+        }
+        if (BUP..IO).contains(&o) && self.boot.is_none() && get(&self.ram, o, s) != v {
+            self.revision = self.revision.wrapping_add(1)
+        }
+        if (SOUND + 0x80000..SCU).contains(&o) {
+            self.scsp_write(o, v, s);
+            return;
+        }
+        // B-bus transfers cross a 16-bit peripheral bus.
+        if (SOUND..SOUND + 0x80000).contains(&o) {
+            self.cpus[self.active].budget -= if s == 4 { 18 } else { 9 }
+        }
+
+        if self.watch != 0 && a & 0x7ffffff <= self.watch && (a & 0x7ffffff) + s > self.watch {
+            self.trace[self.ti & 127] = self.cpus[self.active].pc();
+            self.trace[(self.ti + 1) & 127] = v;
+            self.ti += 2
+        }
+        if o >= VREG {
+            self.last_write = a
+        }
+        if o == CD + 8 {
+            self.drive.hirq &= v as u16;
+            return;
+        }
+        if s == 4 {
+            match o.checked_sub(SCU) {
+                Some(128) => self.dsp.control(v, &self.p.dsp),
+                Some(132) => self.dsp.upload(v),
+                Some(136) => self.dsp.address(v),
+                Some(140) => *self.dsp.data() = v,
+                _ => (),
+            }
+        }
+        if self.watch == 16 && (SCU + 0x80..=SCU + 0x8c).contains(&o) && o != SCU + 0x84 {
+            for value in [self.field, (o - SCU) as u32, v] {
+                self.trace[self.ti & 127] = value;
+                self.ti += 1
+            }
+        }
+        if o == SCU + 0xa4 {
+            self.irq &= v;
+            let old = get(&self.ram, o, s);
+            set(&mut self.ram, o, v & old, s);
+            return;
+        }
+        let was_manual = self.ram[V1REG + 3] & 2 != 0;
+        set(&mut self.ram, o, v, s);
+        if (SCU..SCU + 0x60).contains(&o)
+            && o & 31 == 16
+            && v & 1 != 0
+            && !self.dma
+            && self.ram[o + 7] & 7 == 7
+        {
+            self.transfer((o - SCU) / 32)
+        }
+        if o <= V1REG + 3 && o + s as usize > V1REG + 3 {
+            let mode = self.ram[V1REG + 3];
+            // A parity-only write must not discard an automatic plot.
+            if (mode & 2 != 0) != was_manual || mode & 8 != 0 {
+                self.plots.pending.clear();
+                self.plots.shown.clear();
+            } else if mode & 3 == 3 {
+                self.plots.exchange();
+            }
+            if mode & 3 == 3 {
+                let epoch = be(&self.ram[V1REG + 0x1f4..]).wrapping_add(1);
+                set(&mut self.ram, V1REG + 0x1f4, epoch, 4)
+            }
+        }
+        if o <= V1REG + 5 && o + s as usize > V1REG + 5 && self.ram[V1REG + 5] & 3 == 1 {
+            if self.ram[V1REG + 3] & 10 == 2 {
+                self.plots.plot(&self.ram[VIDEO..]);
+            }
+            self.draw_wait = 2
+        }
+        if o == SMPC + 1 && self.ram[SMPC + 0x61] & 0x20 != 0 {
+            if v & 64 != 0 {
+                self.ram[SMPC + 0x61] = 0
+            } else if v & 128 != 0 {
+                self.peripheral()
+            }
+        }
+        if o == SMPC + 31 {
+            self.smpc(v as u8)
+        }
+        if (CD + 24..=CD + 36).contains(&o) && (o - CD).is_multiple_of(4) {
+            self.drive.input[(o - CD - 24) / 4] = v as u16;
+            if o == CD + 0x24 {
+                self.cmds += 1;
+                self.last_cmd = (self.drive.input[0] >> 8) as u32;
+                if self.watch == 12 && self.last_cmd == 6 {
+                    for v in [
+                        self.field,
+                        self.drive.head as u32,
+                        self.drive.fifo.get(..4).map(be).unwrap_or(0),
+                    ] {
+                        self.trace[self.ti & 127] = v;
+                        self.ti += 1
+                    }
+                }
+                if (self.watch == 10
+                    && matches!(self.last_cmd, 0x10 | 0x11 | 0x30 | 0x40 | 0x44 | 0x46))
+                    || (self.watch == 9 && !matches!(self.last_cmd, 0 | 0x51))
+                {
+                    self.trace[self.ti & 127] =
+                        (self.drive.input[0] as u32) << 16 | self.drive.input[1] as u32;
+                    self.trace[(self.ti + 1) & 127] =
+                        (self.drive.input[2] as u32) << 16 | self.drive.input[3] as u32;
+                    self.ti += 2
+                }
+                if !self.drive.command(&mut self.disc) {
+                    self.error = 9
+                }
+            }
+        }
+        if (IO..CD).contains(&o) {
+            self.internal((o - IO) & 511)
+        }
+    }
+    fn internal(&mut self, off: usize) {
+        let io = IO + self.active * 512;
+        if off == 0x104 || off == 0x114 || off == 0x11c {
+            let divisor = be(&self.ram[io + 0x100..]) as i32 as i64;
+            let n = if off == 0x114 || off == 0x11c {
+                i64::from_be_bytes(self.ram[io + 0x110..io + 0x118].try_into().unwrap())
+            } else {
+                be(&self.ram[io + 0x104..]) as i32 as i64
+            };
+            let q = n
+                .checked_div(divisor)
+                .unwrap_or(i64::MAX)
+                .clamp(i32::MIN as i64, i32::MAX as i64);
+            for k in [0x104, 0x114, 0x11c] {
+                set(&mut self.ram, io + k, q as u32, 4)
+            }
+            for k in [0x110, 0x118] {
+                set(
+                    &mut self.ram,
+                    io + k,
+                    n.checked_rem(divisor).unwrap_or(0) as u32,
+                    4,
+                )
+            }
+        }
+        if !self.dma && matches!(off, 0x18c | 0x19c | 0x1b0) && self.ram[io + 0x1b3] & 1 != 0 {
+            for k in [io + 0x180, io + 0x190] {
+                let c = be(&self.ram[k + 12..]);
+                if c & 3 != 1 {
+                    continue;
+                }
+                let (mut src, mut dst) = (be(&self.ram[k..]), be(&self.ram[k + 4..]));
+                let n = be(&self.ram[k + 8..]) & 0xffffff;
+                let sz = (1 << ((c >> 10) & 3)).min(4);
+                if n > 0x100000 {
+                    self.error = 7;
+                    return;
+                }
+                if self.watch == 14 && (0x200000..0x300000).contains(&(dst & 0x7ffffff)) {
+                    for v in [self.field, src, dst, n, c] {
+                        self.trace[self.ti & 127] = v;
+                        self.ti += 1
+                    }
+                }
+                let inc = |x| match x {
+                    1 => sz,
+                    2 => 0u32.wrapping_sub(sz),
+                    _ => 0,
+                };
+                self.dma = true;
+                if self.watch == 15 && (0x5e00000..0x5f80000).contains(&(dst & 0x7ffffff)) {
+                    for v in [self.field, src, dst, n, c] {
+                        self.trace[self.ti & 127] = v;
+                        self.ti += 1
+                    }
+                }
+                set(&mut self.ram, k + 12, c | 2, 4);
+                if self.watch == 11 && src & 0x7f00000 == 0x5800000 {
+                    for v in [
+                        self.field,
+                        src,
+                        dst,
+                        n,
+                        c,
+                        self.drive.fifo.len() as u32,
+                        self.drive.head as u32,
+                    ] {
+                        self.trace[self.ti & 127] = v;
+                        self.ti += 1
+                    }
+                }
+                for _ in 0..n {
+                    let value = self.read(src, sz);
+                    self.write(dst, value, sz);
+                    src = src.wrapping_add(inc(c >> 12 & 3));
+                    dst = dst.wrapping_add(inc(c >> 14 & 3));
+                }
+                self.dma = false;
+                set(&mut self.ram, k, src, 4);
+                set(&mut self.ram, k + 4, dst, 4);
+                set(&mut self.ram, k + 8, 0, 4);
+            }
+        }
+    }
+    fn trigger_dma(&mut self, events: u32) {
+        if events == 0 || self.dma {
+            return;
+        }
+        for ch in 0..3 {
+            let reg = SCU + ch * 32;
+            if self.ram[reg + 18] & 1 == 0 {
+                continue;
+            }
+            let factor = self.ram[reg + 23] as usize & 7;
+            let signal = [1, 2, 4, 8, 16, 64, 1 << 13, 0][factor];
+            if signal & events != 0 {
+                self.transfer(ch)
+            }
+        }
+    }
+    fn transfer(&mut self, ch: usize) {
+        self.dma = true;
+        let reg = SCU + ch * 32;
+        let add = be(&self.ram[reg + 12..]);
+        let mode = be(&self.ram[reg + 20..]);
+        let mut desc = be(&self.ram[reg + 4..]);
+        let mut budget = 0x200000;
+        for _ in 0..4096 {
+            let (n, mut src, mut dst) = if mode & 0x1000000 == 0 {
+                (be(&self.ram[reg + 8..]), be(&self.ram[reg..]), desc)
+            } else {
+                let n = self.read(desc, 4);
+                let dst = self.read(desc.wrapping_add(4), 4);
+                let src = self.read(desc.wrapping_add(8), 4);
+                desc = desc.wrapping_add(12);
+                (n, src, dst)
+            };
+            if self.watch == 14 && (0x200000..0x300000).contains(&dst) {
+                for v in [self.field, src, dst, n, add] {
+                    self.trace[self.ti & 127] = v;
+                    self.ti += 1
+                }
+            }
+            if self.watch == 11 && src & 0x7f00000 == 0x5800000 {
+                for v in [self.field, src, dst, n, add] {
+                    self.trace[self.ti & 127] = v;
+                    self.ti += 1
+                }
+            }
+            let last = src >> 31 != 0 || mode & 0x1000000 == 0;
+            src &= 0x7ffffff;
+            dst &= 0x7ffffff;
+            let limit = if ch == 0 { 0x100000 } else { 0x1000 };
+            let mut left = if n == 0 { limit } else { n };
+            if left > budget {
+                self.error = 8;
+                break;
+            }
+            budget -= left;
+            if self.watch == 15 && (0x5e00000..0x5f80000).contains(&dst) {
+                for v in [self.field, src, dst, n, add] {
+                    self.trace[self.ti & 127] = v;
+                    self.ti += 1;
+                }
+            }
+            let step = if add & 7 == 0 { 0 } else { 1 << (add & 7) };
+            while left > 0 {
+                let width = if left >= 4 {
+                    4
+                } else if left >= 2 {
+                    2
+                } else {
+                    1
+                };
+                let val = self.read(src, width);
+                if width == 4 && (0x5a00000..0x5fe0000).contains(&dst) {
+                    self.write(dst, val >> 16, 2);
+                    self.write(dst.wrapping_add(step), val, 2);
+                    dst = dst.wrapping_add(2 * step)
+                } else {
+                    self.write(dst, val, width);
+                    dst = dst.wrapping_add(step)
+                }
+                if add & 0x100 != 0 {
+                    src = src.wrapping_add(width)
+                }
+                left -= width;
+            }
+            if mode & 0x10000 != 0 {
+                set(&mut self.ram, reg, src, 4)
+            }
+            if mode & 0x100 != 0 {
+                set(
+                    &mut self.ram,
+                    reg + 4,
+                    if mode & 0x1000000 != 0 { desc } else { dst },
+                    4,
+                )
+            }
+            if last {
+                break;
+            }
+        }
+        set(&mut self.ram, reg + 16, 0, 4);
+        self.done[ch] = 2 + (0x200000 - budget) / 2048;
+        self.dma = false;
+    }
+    fn peripheral(&mut self) {
+        self.irq |= 128;
+        // First and only peripheral block. PDL marks its start, NPE is clear.
+        self.ram[SMPC + 0x61] = 0xc0 | (self.ram[SMPC + 3] >> 4);
+        let pad = !self.pad;
+        let mut packet = [0xf1, 0x02, (pad >> 8) as u8, pad as u8, 0xf0, 0, 0, 0];
+        if self.second_pad {
+            packet[4..].copy_from_slice(&[0xf1, 0x02, (pad >> 24) as u8, (pad >> 16) as u8]);
+        }
+        let size = if self.second_pad { 8 } else { 5 };
+        for (i, v) in packet[..size].iter().enumerate() {
+            self.ram[SMPC + 33 + 2 * i] = *v
+        }
+    }
+    fn smpc(&mut self, cmd: u8) {
+        self.ram[SMPC + 0x63] = 0;
+        self.ram[SMPC + 0x5f] = cmd;
+        match cmd {
+            2 => {
+                self.slave = true;
+                // The slave starts at the BIOS hand-off vector. Saturn
+                // dual-CPU documentation specifies FRT input capture at
+                // priority 15 and vector 0x64 for this hand-off.
+                let io = IO + 512;
+                self.ram[io + 0x10] = 0x81;
+                self.ram[io + 0x11] = 0;
+                self.ram[io + 0x60] = 0x0f;
+                self.ram[io + 0x66] = 0x64;
+                self.cpus[1].asleep = false;
+                let r = &mut self.cpus[1].r;
+                r[15] = 0x6001000;
+                r[PC as usize] = be(&self.ram[HIGH + 0x250..]);
+                r[SR as usize] = 0xf0;
+                r[VBR as usize] = 0x6000400
+            }
+            3 => self.slave = false,
+            6 => {
+                self.driver = self
+                    .p
+                    .drivers
+                    .iter()
+                    .position(|d| {
+                        let entry = be(&d.image[4..]) as usize;
+                        entry + 6 <= d.image.len()
+                            && d.image[4..8] == self.ram[SOUND + 4..SOUND + 8]
+                            && d.image[entry..entry + 6]
+                                == self.ram[SOUND + entry..SOUND + entry + 6]
+                    })
+                    .unwrap_or(0);
+                self.sound = true;
+                self.fault68 = 0;
+                let c = &mut self.cpus[2];
+                *c = Cpu::default();
+                c.r[15] = be(&self.ram[SOUND..]);
+                c.r[22] = be(&self.ram[SOUND + 4..]);
+                c.r[16] = 0x2700
+            }
+            7 => self.sound = false,
+            14 | 15 => self.nmi = true,
+            0x10 => {
+                if self.ram[SMPC + 1] & 1 == 0 {
+                    self.peripheral();
+                    return;
+                }
+                self.irq |= 128;
+                self.ram[SMPC + 0x61] = if self.ram[SMPC + 3] & 8 != 0 {
+                    0x60
+                } else {
+                    0x40
+                };
+                for (i, v) in [
+                    0x80,
+                    0x20,
+                    0x26,
+                    0x1c,
+                    0x30,
+                    0x12,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0x34 | (!self.sound) as u8,
+                    0,
+                ]
+                .iter()
+                .enumerate()
+                {
+                    self.ram[SMPC + 33 + 2 * i] = *v
+                }
+            }
+            _ => (),
+        }
+    }
+    fn interrupt(&mut self, vector: u32, level: u32) {
+        let c = &mut self.cpus[self.active];
+        c.asleep = false;
+        let pc = c.pc();
+        let sr = c.r[16];
+        c.r[15] = c.r[15].wrapping_sub(8);
+        let sp = c.r[15];
+        let vbr = c.r[18];
+        c.r[16] = (sr & !240) | (level << 4);
+        self.write(sp, pc, 4);
+        self.write(sp.wrapping_add(4), sr, 4);
+        let dest = self.read(vbr.wrapping_add(vector * 4), 4);
+        self.cpus[self.active].r[22] = dest;
+    }
+    // SH7604 FRT input capture. Setting ICF alone wakes polling software,
+    // but SLEEP also needs the interrupt routed through IPRB and VCRC.
+    pub fn timer_state(&self, k: usize) -> u32 {
+        get(&self.ram, IO + 512 + [0x10, 0x60, 0x64, 0x66, 0x68][k], 2) & 65535
+    }
+    pub fn capture_irq(&mut self) {
+        let io = IO + 512 * self.active;
+        if self.ram[io + 0x10] & self.ram[io + 0x11] & 0x80 == 0 {
+            return;
+        }
+        let level = u32::from(self.ram[io + 0x60] & 15);
+        if level > (self.cpus[self.active].r[16] >> 4 & 15) {
+            let vector = u32::from(self.ram[io + 0x66] & 127);
+            self.interrupt(vector, level);
+        }
+    }
+    pub fn event(&mut self) {
+        if self.active != 0 {
+            return;
+        }
+        self.drive.tick();
+        for ch in 0..3 {
+            if self.done[ch] != 0 {
+                self.done[ch] -= 1;
+                if self.done[ch] == 0 {
+                    self.irq |= 1 << (11 - ch)
+                }
+            }
+        }
+        if self.nmi {
+            self.nmi = false;
+            self.interrupt(11, 15);
+            return;
+        }
+        if self.boot.is_some() {
+            return;
+        }
+        let visible = self.visible();
+        let mut event = 0;
+        if self.line == visible {
+            event |= 1
+        }
+        if self.line == 0 {
+            // Reserved sideband in the snapshot, outside the visible registers.
+            set(&mut self.ram, V1REG + 0x1f0, self.field, 4);
+            event |= 2
+        }
+        if self.line < visible {
+            event |= 4
+        }
+        let timer = be(&self.ram[SCU + 0x90..]) & 1023;
+        if self.line == timer && be(&self.ram[SCU + 0x98..]) & 1 != 0 {
+            event |= 8
+        }
+        if self.line == 0 && self.ram[V1REG + 5] & 3 == 2 {
+            self.draw_wait = 8
+        }
+        if self.draw_wait > 0 {
+            self.draw_wait -= 1;
+            if self.draw_wait == 0 {
+                event |= 1 << 13
+            }
+        }
+        // SCU DMA channels can be armed for a peripheral event even when
+        // the corresponding CPU interrupt is masked.
+        self.trigger_dma(event | (self.irq & 64));
+        // Take the automatic plot after any VBlank-out DMA has populated
+        // the list. During the next VBlank the SH-2 can replace its contents.
+        if self.line == 0 && self.ram[V1REG + 3] & 10 == 0 && self.ram[V1REG + 5] & 3 == 2 {
+            self.plots.shown.resize(VIDEO_BYTES, 0);
+            self.plots.shown[..0x80000].copy_from_slice(&self.ram[VIDEO..VIDEO + 0x80000]);
+        }
+        let mask = be(&self.ram[SCU + 0xa0..]);
+        let status = be(&self.ram[SCU + 0xa4..]) | event | self.irq;
+        set(&mut self.ram, SCU + 0xa4, status, 4);
+        self.irq |= event & !mask;
+        let pending = self.irq & !mask;
+        if pending != 0 {
+            let i = pending.trailing_zeros();
+            let level = [15, 14, 13, 12, 11, 10, 9, 8, 8, 6, 6, 5, 3, 2, 1, 1][i as usize];
+            if level > (self.cpus[0].r[16] >> 4 & 15) {
+                self.irq &= !(1 << i);
+                set(&mut self.ram, SCU + 0xa4, status & !(1 << i), 4);
+                self.interrupt(64 + i, level)
+            }
+        }
+    }
+    fn launch(&mut self) {
+        let img = self.boot.take().unwrap();
+        let base = code(img.load).unwrap();
+        self.ram[HIGH + 0x2000..HIGH + 0x2000 + img.ip.len()].copy_from_slice(&img.ip);
+        self.ram[base..base + img.main.len()].copy_from_slice(&img.main);
+        self.cpus[0] = Cpu::default();
+        let r = &mut self.cpus[0].r;
+        r[PC as usize] = if img.ip.len() > 0xe21 && img.ip[0xe00..0xe20].iter().all(|x| *x == 0) {
+            0x06002e20
+        } else {
+            0x06002e00
+        };
+        r[15] = be(&img.ip[232..]);
+        if r[15] == 0 {
+            r[15] = 0x6002000
+        }
+        r[VBR as usize] = 0x6000000;
+        r[SR as usize] = 0;
+        set(&mut self.ram, VREG, 0x8000, 2);
+        set(&mut self.ram, SCU + 0xa0, 0xbfff, 4);
+    }
+    pub fn link(&mut self) -> i32 {
+        if self.active == 3 {
+            let target = self
+                .dsp
+                .link(self.p.count() + self.p.audio_bytes / 2 + 1, &mut self.irq);
+            if target < 0 {
+                self.active = self.dsp.previous;
+            }
+            return target;
+        }
+        if self.active == 0
+            && self.boot.is_some()
+            && matches!(self.cpus[0].pc() & 0x7ffffff, 0x6002000..=0x60fffff)
+        {
+            self.launch();
+            return -1;
+        }
+        let cpu = &mut self.cpus[self.active];
+        if cpu.budget <= 0 || self.error != 0 || cpu.asleep {
+            return -1;
+        }
+        let pc = cpu.pc();
+        if self.active == 2 {
+            let off = (pc & 0xffffff) as usize;
+            let Some(driver) = self.p.drivers.get(self.driver) else {
+                self.fault68 = 1;
+                self.sound = false;
+                return -1;
+            };
+            let (size, alternate) = driver.layout.get(off / 2).copied().unwrap_or_default();
+            let n = (off + size as usize).min(driver.image.len());
+            if off & 1 == 0
+                && alternate
+                && self.ram[SOUND + off..SOUND + off + 4] == [0x4e, 0x71, 0x4e, 0x71]
+            {
+                cpu.budget -= 8;
+                cpu.count += 2;
+                return (self.p.count() + self.p.audio_bytes / 2) as i32;
+            }
+            let compare_end = if n == off + 4 && get(&driver.image, off, 2) & 0xf1ff == 0x303c {
+                off + 2
+            } else {
+                n
+            };
+            if off + 2 > n
+                || !off.is_multiple_of(2)
+                || driver.image[off..compare_end] != self.ram[SOUND + off..SOUND + compare_end]
+            {
+                self.fault68 = 1;
+                self.sound = false;
+                return -1;
+            }
+            cpu.budget -= 10;
+            cpu.count += 1;
+            return (self.p.count() + driver.base + off / 2) as i32;
+        }
+        if self.watch & 0x80000000 != 0 && pc == self.watch & 0x7ffffff {
+            for i in [21, 0, 4, 5, 6, 7, 8, 9] {
+                self.trace[self.ti & 127] = cpu.r[i];
+                self.ti += 1
+            }
+        }
+        if self.tracing && self.active == 0 {
+            self.trace[self.ti & 127] = pc;
+            self.ti += 1
+        }
+        if pc & 1 != 0 {
+            self.error = 1;
+            return -1;
+        }
+        let Some(rec) = code(pc).and_then(|pos| self.p.resolve(pos, &self.ram)) else {
+            self.error = 2;
+            return -1;
+        };
+        cpu.r[ENTRY as usize] = (rec >> 5) & 31;
+        cpu.count += (rec & 31) as u64;
+        cpu.budget -= (rec & 31) as i32 + 1;
+        (rec >> 10) as i32
+    }
+    pub fn trap(&mut self, pc: u32, n: u32) -> u32 {
+        if n == 257 {
+            self.error = 3;
+            return pc;
+        }
+        if n == 256 {
+            self.cpus[self.active].asleep = true;
+            return pc;
+        }
+        let r = &mut self.cpus[self.active].r;
+        let sp = r[15].wrapping_sub(8);
+        r[15] = sp;
+        let sr = r[SR as usize];
+        let addr = r[VBR as usize].wrapping_add(4 * n);
+        self.write(sp, pc, 4);
+        self.write(sp.wrapping_add(4), sr, 4);
+        self.read(addr, 4)
+    }
+}
