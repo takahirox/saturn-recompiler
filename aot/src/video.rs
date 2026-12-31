@@ -987,34 +987,91 @@ impl View<'_> {
                                     x = x.min(right);
                                     y = y.min(bottom)
                                 }
-                                for j in y.max(0)..(y + dh).min(h as i32) {
-                                    let ty = sample_axis(
-                                        (j - y) as usize,
-                                        dh as usize,
-                                        th,
-                                        cmd & 32 != 0,
-                                    );
-                                    for i in x.max(0)..(x + dw).min(w as i32) {
-                                        limit -= 1;
-                                        if limit < 0 {
-                                            return;
+                                // Unscaled, forward sprites have contiguous rows. Decode
+                                // packed indices or RGB words directly, preserving the
+                                // source end-code count even left of the screen.
+                                let format = mode >> 3 & 7;
+                                let left = x.max(0);
+                                let right = (x + dw).min(w as i32);
+                                let top = y.max(0);
+                                let bottom = (y + dh).min(h as i32);
+                                let area = i64::from((right - left).max(0))
+                                    * i64::from((bottom - top).max(0));
+                                if kind == 0
+                                    && cmd & 48 == 0
+                                    && mode & 0x8507 == 0
+                                    && (format == 0 && !end || format == 5)
+                                    && area <= limit
+                                {
+                                    limit -= area;
+                                    let stop = right.min(sys.0 + 1);
+                                    let opaque = mode & 64 != 0;
+                                    let mask = if eight { 255 } else { 65535 };
+                                    if left < stop {
+                                        for j in top..bottom.min(sys.1 + 1) {
+                                            let row = (j - y) as usize * tw;
+                                            let at = j as usize * w + left as usize;
+                                            let dest = &mut out[at..at + (stop - left) as usize];
+                                            let start = (left - x) as usize;
+                                            if format == 0 {
+                                                let base = (color & !15 & mask) as u16;
+                                                for (i, dst) in dest.iter_mut().enumerate() {
+                                                    let q = row + start + i;
+                                                    let b = self.0[(src + (q >> 1)) & 0x7ffff];
+                                                    let index = (b >> ((1 - (q & 1)) * 4)) & 15;
+                                                    if index != 0 || opaque {
+                                                        *dst = base | u16::from(index);
+                                                    }
+                                                }
+                                            } else {
+                                                let mut marks = 0;
+                                                for col in 0..start + dest.len() {
+                                                    let value = self
+                                                        .word((src + 2 * (row + col)) & 0x7fffe);
+                                                    if end && value == 0x7fff {
+                                                        marks += 1;
+                                                        if marks == 2 {
+                                                            break;
+                                                        }
+                                                    } else if col >= start
+                                                        && (value & 0x8000 != 0 || opaque)
+                                                    {
+                                                        dest[col - start] = (value & mask) as u16;
+                                                    }
+                                                }
+                                            }
                                         }
-                                        plot(
-                                            out,
-                                            i,
-                                            j,
-                                            sample_column(
-                                                (i - x) as usize,
-                                                dw as usize,
-                                                tw,
-                                                cmd & 16 != 0,
-                                                hss,
-                                                odd,
-                                            ),
-                                            ty,
-                                            (i - x, dw - 1),
-                                            (j - y, dh - 1),
-                                        )
+                                    }
+                                } else {
+                                    for j in top..bottom {
+                                        let ty = sample_axis(
+                                            (j - y) as usize,
+                                            dh as usize,
+                                            th,
+                                            cmd & 32 != 0,
+                                        );
+                                        for i in left..right {
+                                            limit -= 1;
+                                            if limit < 0 {
+                                                return;
+                                            }
+                                            plot(
+                                                out,
+                                                i,
+                                                j,
+                                                sample_column(
+                                                    (i - x) as usize,
+                                                    dw as usize,
+                                                    tw,
+                                                    cmd & 16 != 0,
+                                                    hss,
+                                                    odd,
+                                                ),
+                                                ty,
+                                                (i - x, dw - 1),
+                                                (j - y, dh - 1),
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1395,7 +1452,11 @@ impl View<'_> {
         let sx = w >> usize::from(low_x);
         let sy = h >> usize::from(low_y);
         self.sprites(&mut sprite[..sx * sy], sx, sy);
-        if low_x || low_y {
+        // Automatic, non-woven fields do not consume display-size
+        // history. Let the fragment shader expand the native VDP1 raster.
+        let compact =
+            gpu && self.reg(0x202) & 2 == 0 && (h < 448 || low_y || self.reg(0x3f8) & 1 != 0);
+        if !compact && (low_x || low_y) {
             for j in (0..h).rev() {
                 for i in (0..w).rev() {
                     sprite[j * w + i] =
@@ -1406,6 +1467,8 @@ impl View<'_> {
         fields.update(self, sprite, w, h);
         if gpu {
             self.packet(pixels, w, h, &base_layers[..active]);
+            pixels[228] = u32::from(compact && low_x);
+            pixels[229] = u32::from(compact && low_y);
             return ((w << 16) | h) as u32;
         }
         #[cfg(test)]
@@ -1705,7 +1768,7 @@ pub fn gpu_field() -> u32 {
         // Only the transport copy is packed. Interlace history remains
         // full width and sprites() clears the raster on the next draw.
         if size != 0 && r.frame[227] != 0 {
-            let dots = (size >> 16) * (size & 65535);
+            let dots = ((size >> 16) * (size & 65535)) >> (r.frame[228] + r.frame[229]);
             for i in 0..dots as usize / 2 {
                 r.sprite[i] = r.sprite[i * 2] | (r.sprite[i * 2 + 1] << 8);
             }
@@ -1768,6 +1831,36 @@ mod accuracy {
         let mut frame = vec![0; 320 * 224];
         View(data).draw(&mut frame, &mut vec![0; 320 * 224]);
         frame
+    }
+    #[test]
+    fn contiguous_sprites_match_general_clipping() {
+        let mut d = vec![0; VIDEO_BYTES];
+        wr(&mut d, 6, 0x7f0);
+        wr(&mut d, 8, 128);
+        wr(&mut d, 10, 0x202);
+        wr(&mut d, 32, 0x8000);
+        for i in 0..32 {
+            wr(
+                &mut d,
+                1024 + 2 * i,
+                [0x8123, 0x7fff, 0, 0x8000, 0x1234, 0x89ab][i % 6],
+            );
+        }
+        for eight in [0, 1] {
+            wr(&mut d, V + 0x200, eight);
+            for x in [-20i16, -4, -1, 0, 5, 14] {
+                wr(&mut d, 12, x as u16);
+                for flags in [0x80, 0xc0, 0x28, 0x68, 0xa8, 0xe8] {
+                    let mut compare = |user: u16| {
+                        wr(&mut d, 4, flags | user);
+                        let mut buf = [0; 24];
+                        View(&d).sprites(&mut buf, 12, 2);
+                        buf
+                    };
+                    assert_eq!(compare(0), compare(0x400));
+                }
+            }
+        }
     }
     #[test]
     fn indexed_quads_match_full_clip_path() {

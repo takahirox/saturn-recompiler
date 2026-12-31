@@ -25,7 +25,7 @@ pub struct Cpu {
     pub count: u64,
 }
 impl Cpu {
-    fn fold(&mut self, kind: Spin, len: u32, ram: &[u8]) {
+    fn fold(&mut self, kind: Spin, len: u32, ram: &[u8], cpu: usize) {
         // link() is called only with positive credit. Round up as usual
         // and carry the final overrun to the next scheduling slice.
         let mut extra = (self.budget as u32 - 1) / (len + 1);
@@ -45,6 +45,29 @@ impl Cpu {
                     return;
                 }
             }
+            (
+                Spin::TestAdd {
+                    addr,
+                    mask,
+                    counter,
+                    delta,
+                },
+                4,
+            ) => {
+                let a = self.r[addr as usize];
+                let offset = if a == 0xfffffe11 {
+                    IO + cpu * 512 + 17
+                } else if let Some(o) = work_ram(a) {
+                    o
+                } else {
+                    return;
+                };
+                if get(ram, offset, 1) & self.r[mask as usize] != 0 {
+                    return;
+                }
+                let r = &mut self.r[counter as usize];
+                *r = r.wrapping_add(extra.wrapping_mul(delta as u32));
+            }
             (Spin::Idle, 2) => (),
             _ => return,
         }
@@ -56,7 +79,57 @@ impl Cpu {
         self.r[PC as usize]
     }
 }
+// A CPU owns the bus until the next scheduler boundary. If a chain of
+// translated blocks returns to identical architectural state using only
+// reads that are stable throughout a slice, subsequent complete laps have identical effects.
+// ENTRY is dispatch scratch, overwritten at every link.
+#[derive(Default)]
+struct SliceStart {
+    regs: [u32; ENTRY as usize],
+    credit: i32,
+    count: u64,
+}
+impl SliceStart {
+    fn begin(&mut self, c: &Cpu) {
+        self.regs.copy_from_slice(&c.r[..ENTRY as usize]);
+        self.credit = c.budget;
+        self.count = c.count;
+    }
+    #[inline]
+    fn cancel(&mut self) {
+        self.credit = 0;
+    }
+    #[inline]
+    fn repeat(&mut self, c: &mut Cpu) {
+        if self.credit <= c.budget || self.regs[PC as usize] != c.pc() {
+            return;
+        }
+        let cycles = self.credit - c.budget;
+        self.cancel();
+        // Leave the last block (and any overrun) to the normal dispatcher.
+        if cycles < c.budget && self.regs == c.r[..ENTRY as usize] {
+            let laps = (c.budget - 1) / cycles;
+            c.budget -= laps * cycles;
+            c.count += laps as u64 * (c.count - self.count);
+        }
+    }
+}
+
+#[inline]
+fn work_ram(a: u32) -> Option<usize> {
+    if a >= 0x4000_0000 {
+        return None;
+    }
+    let x = a as usize & 0x7ff_ffff;
+    match x {
+        0x6000000..=0x7ffffff => Some(HIGH + (x & 0xfffff)),
+        0x200000..=0x2fffff => Some(LOW + (x & 0xfffff)),
+        _ => None,
+    }
+}
+
 pub struct Machine {
+    start: SliceStart,
     pub dsp: crate::dsp::Dsp,
     pub revision: u32,
     pub slot: crate::cartridge::Slot,
@@ -97,17 +170,60 @@ pub struct Machine {
 // A manual plot can be followed immediately by another command list.
 // Preserve the source for the most recent completed plot until the game
 // asks to display it. Neither copy is mapped into guest address space.
-#[derive(Default)]
 struct PlotBuffers {
     pending: Vec<u8>,
     shown: Vec<u8>,
+    // Writes to live VRAM and changes to the displayed list have
+    // independent lifetimes. Publication can miss several VBlanks.
+    writes: u32,
+    ready: u32,
+}
+impl Default for PlotBuffers {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+            shown: Vec::new(),
+            writes: u32::MAX,
+            ready: u32::MAX,
+        }
+    }
 }
 impl PlotBuffers {
+    fn automatic(&mut self, source: &[u8]) {
+        if self.shown.is_empty() {
+            self.shown.resize(VIDEO_BYTES, 0);
+            self.writes = u32::MAX;
+        }
+        self.ready |= self.writes;
+        let mut pages = std::mem::take(&mut self.writes);
+        while pages != 0 {
+            let first = pages.trailing_zeros();
+            let end = first + (pages >> first).trailing_ones();
+            let span = (first as usize) << 14..(end as usize) << 14;
+            self.shown[span.clone()].copy_from_slice(&source[span]);
+            if end == 32 {
+                break;
+            }
+            pages &= u32::MAX << end;
+        }
+    }
+    fn take_dirty(&mut self) -> u32 {
+        if self.shown.is_empty() {
+            self.ready |= std::mem::take(&mut self.writes);
+        }
+        std::mem::take(&mut self.ready)
+    }
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.shown.clear();
+        self.ready = u32::MAX;
+    }
     fn plot(&mut self, source: &[u8]) {
         self.pending.resize(VIDEO_BYTES, 0);
         self.pending[..0x80000].copy_from_slice(&source[..0x80000]);
     }
     fn exchange(&mut self) {
+        self.ready = u32::MAX;
         if !self.pending.is_empty() {
             std::mem::swap(&mut self.pending, &mut self.shown);
             self.pending.clear();
@@ -117,6 +233,9 @@ impl PlotBuffers {
     }
 }
 impl Machine {
+    pub fn take_plot_dirty(&mut self) -> u32 {
+        self.plots.take_dirty()
+    }
     pub fn plot_ptr(&self) -> *const u8 {
         if self.plots.shown.is_empty() {
             self.ram[VIDEO..].as_ptr()
@@ -133,6 +252,7 @@ impl Machine {
         frame.as_ptr()
     }
 }
+#[inline(always)]
 fn get(b: &[u8], i: usize, s: u32) -> u32 {
     match s {
         1 => b[i] as i8 as u32,
@@ -140,8 +260,14 @@ fn get(b: &[u8], i: usize, s: u32) -> u32 {
         _ => be(&b[i..]),
     }
 }
+#[inline(always)]
 fn set(b: &mut [u8], i: usize, v: u32, s: u32) {
-    b[i..i + s as usize].copy_from_slice(&v.to_be_bytes()[4 - s as usize..]);
+    match s {
+        1 => b[i] = v as u8,
+        2 => b[i..i + 2].copy_from_slice(&(v as u16).to_be_bytes()),
+        4 => b[i..i + 4].copy_from_slice(&v.to_be_bytes()),
+        _ => b[i..i + s as usize].copy_from_slice(&v.to_be_bytes()[4 - s as usize..]),
+    }
 }
 // PRS has no magic number. Alongside the common vector-table layout,
 // inspect a bounded expansion for a cluster of SH-2 function boundaries.
@@ -616,6 +742,7 @@ impl Machine {
             dsp: Default::default(),
             revision: 0,
             slot: Default::default(),
+            start: SliceStart::default(),
             dirty_bg: u32::MAX,
             driver: 0,
             done: [0; 3],
@@ -651,6 +778,13 @@ impl Machine {
             tracing: false,
         })
     }
+    pub fn begin_slice(&mut self) {
+        if self.active < 2 && !self.tracing && self.watch == 0 && self.boot.is_none() {
+            self.start.begin(&self.cpus[self.active]);
+        } else {
+            self.start.cancel();
+        }
+    }
     fn offset(&self, a: u32) -> Option<usize> {
         if self.active < 2 && (0xc0000000..0xc0001000).contains(&a) {
             return Some(CACHE + self.active * 4096 + (a as usize & 4095));
@@ -681,7 +815,19 @@ impl Machine {
     fn visible(&self) -> u32 {
         [224, 240, 256, 224][self.ram[VREG + 1] as usize >> 4 & 3]
     }
+    #[inline(always)]
     pub fn read(&mut self, a: u32, s: u32) -> u32 {
+        if let Some(o) = work_ram(a) {
+            return get(&self.ram, o, s);
+        }
+        self.bus_read(a, s)
+    }
+    fn bus_read(&mut self, a: u32, s: u32) -> u32 {
+        // The input-capture flag can be set by the other SH-2 between
+        // slices. The free-running counter itself must still be sampled.
+        if a != 0xfffffe11 || s != 1 {
+            self.start.cancel();
+        }
         let Some(o) = self.offset(a) else {
             let physical = a & 0x7ff_ffff;
             if a < 0x4000_0000 && (0x0200_0000..0x0500_0000).contains(&physical) {
@@ -761,7 +907,18 @@ impl Machine {
         }
         get(&self.ram, o, s)
     }
+    #[inline(always)]
     pub fn write(&mut self, a: u32, v: u32, s: u32) {
+        self.start.cancel();
+        if self.watch == 0 {
+            if let Some(o) = work_ram(a).filter(|&o| o + s as usize <= END) {
+                set(&mut self.ram, o, v, s);
+                return;
+            }
+        }
+        self.bus_write(a, v, s)
+    }
+    fn bus_write(&mut self, a: u32, v: u32, s: u32) {
         match a & 0x7ffffff {
             0x1000000..=0x17fffff => {
                 self.ram[IO + 512 + 17] |= 128;
@@ -793,10 +950,19 @@ impl Machine {
         }
         // Track every bus writer, including both DMA controllers and the
         // DSP. The producer consumes these bits only for published fields.
+        if (VIDEO - 3..VIDEO + 0x80000).contains(&o) {
+            let offset = o.saturating_sub(VIDEO);
+            let last = (offset + s as usize - 1) >> 14;
+            self.plots.writes |= (1 << (offset >> 14)) | (1 << last.min(31));
+        }
         if (VDP2..CRAM).contains(&o) {
             let first = (o - VDP2) >> 14;
             let last = (o - VDP2 + s as usize - 1) >> 14;
             self.dirty_bg |= (1 << first) | (1 << last.min(31));
+        }
+        if self.watch == 0 && (VIDEO..VREG).contains(&o) {
+            set(&mut self.ram, o, v, s);
+            return;
         }
         if self.active == 3 {
             if (LOW..SCU).contains(&o) {
@@ -870,8 +1036,7 @@ impl Machine {
             let mode = self.ram[V1REG + 3];
             // A parity-only write must not discard an automatic plot.
             if (mode & 2 != 0) != was_manual || mode & 8 != 0 {
-                self.plots.pending.clear();
-                self.plots.shown.clear();
+                self.plots.clear();
             } else if mode & 3 == 3 {
                 self.plots.exchange();
             }
@@ -1293,8 +1458,7 @@ impl Machine {
         // Take the automatic plot after any VBlank-out DMA has populated
         // the list. During the next VBlank the SH-2 can replace its contents.
         if self.line == 0 && self.ram[V1REG + 3] & 10 == 0 && self.ram[V1REG + 5] & 3 == 2 {
-            self.plots.shown.resize(VIDEO_BYTES, 0);
-            self.plots.shown[..0x80000].copy_from_slice(&self.ram[VIDEO..VIDEO + 0x80000]);
+            self.plots.automatic(&self.ram[VIDEO..]);
         }
         let mask = be(&self.ram[SCU + 0xa0..]);
         let status = be(&self.ram[SCU + 0xa4..]) | event | self.irq;
@@ -1378,7 +1542,10 @@ impl Machine {
             };
             if off + 2 > n
                 || !off.is_multiple_of(2)
-                || driver.image[off..compare_end] != self.ram[SOUND + off..SOUND + compare_end]
+                || !same_bytes(
+                    &driver.image[off..compare_end],
+                    &self.ram[SOUND + off..SOUND + compare_end],
+                )
             {
                 self.fault68 = 1;
                 self.sound = false;
@@ -1402,13 +1569,14 @@ impl Machine {
             self.error = 1;
             return -1;
         }
+        self.start.repeat(cpu);
         let Some(rec) = code(pc).and_then(|pos| self.p.resolve(pos, &self.ram)) else {
             self.error = 2;
             return -1;
         };
         let spin = self.p.spins[(rec >> 10) as usize];
         if spin != Spin::None && !self.tracing && self.watch == 0 {
-            cpu.fold(spin, rec & 31, &self.ram);
+            cpu.fold(spin, rec & 31, &self.ram, self.active);
         }
         cpu.r[ENTRY as usize] = (rec >> 5) & 31;
         cpu.count += (rec & 31) as u64;
@@ -1444,7 +1612,7 @@ fn spin_slices_match_single_steps() {
                 ..Cpu::default()
             };
             cpu.r[5] = count;
-            cpu.fold(Spin::Count(5), 2, &[]);
+            cpu.fold(Spin::Count(5), 2, &[], 0);
             let mut n = count;
             let mut left = credit;
             while left > 3 && n != 1 {
@@ -1464,14 +1632,127 @@ fn spin_slices_match_single_steps() {
     let mut ram = vec![0; END];
     for addr in [0x05f80000, 0xfffffe10, 0x46000000] {
         cpu.r[GBR as usize] = addr;
-        cpu.fold(Spin::Poll(0), 3, &ram);
+        cpu.fold(Spin::Poll(0), 3, &ram, 0);
         assert_eq!(cpu.budget, 106);
     }
     cpu.r[GBR as usize] = 0x26000000;
     ram[HIGH + 4] = 0x80;
-    cpu.fold(Spin::Poll(4), 3, &ram);
-    cpu.fold(Spin::Poll(3), 4, &ram);
+    cpu.fold(Spin::Poll(4), 3, &ram, 0);
+    cpu.fold(Spin::Poll(3), 4, &ram, 0);
     assert_eq!(cpu.budget, 106);
-    cpu.fold(Spin::Poll(3), 3, &ram);
+    cpu.fold(Spin::Poll(3), 3, &ram, 0);
     assert_eq!((cpu.budget, cpu.count), (2, 78));
+}
+
+#[test]
+fn repeated_read_only_laps_preserve_cycle_debt() {
+    for credit in 1..=106 {
+        let mut c = Cpu {
+            budget: credit,
+            count: 100,
+            ..Cpu::default()
+        };
+        c.r[PC as usize] = 0x6004000;
+        let mut start = SliceStart::default();
+        start.begin(&c);
+        start.repeat(&mut c);
+        assert_eq!(c.budget, credit);
+        c.count += 6;
+        c.budget -= 8;
+        if c.budget <= 0 {
+            continue;
+        }
+        let mut altered = c.clone();
+        altered.r[16] ^= 1;
+        start.repeat(&mut altered);
+        assert_eq!(altered.budget, c.budget);
+        start.begin(&c);
+        start.cancel();
+        altered = c.clone();
+        altered.budget -= 1;
+        start.repeat(&mut altered);
+        assert_eq!(altered.budget, c.budget - 1);
+        c.budget = credit;
+        c.count = 100;
+        start.begin(&c);
+        c.r[ENTRY as usize] = 4;
+        c.budget -= 8;
+        c.count += 6;
+        start.repeat(&mut c);
+        let laps = (credit - 1) / 8;
+        assert_eq!(c.budget, credit - laps * 8);
+        assert_eq!(c.count, 100 + laps as u64 * 6);
+    }
+}
+#[test]
+fn only_work_ram_aliases_use_direct_access() {
+    for a in (0u32..=u32::MAX).step_by(0x80000) {
+        let expected = code(a).filter(|p| a < 0x40000000 && (LOW..END).contains(p));
+        assert_eq!(work_ram(a), expected);
+    }
+}
+
+#[test]
+fn plot_pages_follow_display_ownership() {
+    let mut plots = PlotBuffers::default();
+    let mut vram = vec![0; 0x80000];
+    plots.automatic(&vram);
+    assert_eq!(plots.take_dirty(), u32::MAX);
+    for page in [1, 2, 31, 0] {
+        plots.writes |= 1 << page;
+        vram[page << 14] += 1;
+        plots.automatic(&vram);
+    }
+    assert_eq!(plots.shown[..0x80000], vram);
+    plots.writes |= 8;
+    vram[3 << 14] = 1;
+    assert_eq!(plots.take_dirty(), 0x80000007);
+    assert_eq!(plots.take_dirty(), 0);
+    assert_eq!(plots.shown[3 << 14], 0);
+    plots.automatic(&vram);
+    assert_eq!(plots.take_dirty(), 8);
+    plots.clear();
+    assert_eq!(plots.take_dirty(), u32::MAX);
+    plots.plot(&vram);
+    vram[0] += 1;
+    plots.writes |= 1;
+    plots.exchange();
+    assert_eq!(plots.take_dirty(), u32::MAX);
+    assert_ne!(plots.shown[0], vram[0]);
+    plots.exchange();
+    assert_eq!(plots.take_dirty(), u32::MAX);
+}
+
+#[test]
+fn input_capture_poll_preserves_the_delay_slot() {
+    let kind = Spin::TestAdd {
+        addr: 4,
+        mask: 5,
+        counter: 6,
+        delta: -1,
+    };
+    let mut ram = vec![0; TOTAL];
+    ram[IO + 17] = 0x80;
+    for (cpu, addr, repeats) in [
+        (0, 0xfffffe11, false),
+        (1, 0xfffffe11, true),
+        (0, 0xfffffe12, false),
+        (1, 0x06000000, true),
+    ] {
+        let mut c = Cpu {
+            budget: 106,
+            ..Cpu::default()
+        };
+        c.r[4] = addr;
+        c.r[5] = 0x80;
+        c.fold(kind, 4, &ram, cpu);
+        assert_eq!(
+            (c.budget, c.count, c.r[6]),
+            if repeats {
+                (1, 84, 0u32.wrapping_sub(21))
+            } else {
+                (106, 0, 0)
+            }
+        );
+    }
 }

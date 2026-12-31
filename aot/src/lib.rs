@@ -135,6 +135,10 @@ pub fn write(a: u32, v: u32, s: u32) {
     with(|m| m.write(a, v, s))
 }
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
+pub fn take_plot_dirty() -> u32 {
+    with(Machine::take_plot_dirty)
+}
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub fn take_bg_dirty() -> u32 {
     with(|m| std::mem::take(&mut m.dirty_bg))
 }
@@ -223,7 +227,8 @@ pub fn prepare(cpu: usize, budget: i32, line: u32, field: u32) -> usize {
         }
         let c = &mut m.cpus[cpu];
         c.budget = budget + c.budget.min(0);
-        c.r.as_mut_ptr() as usize
+        m.begin_slice();
+        m.cpus[cpu].r.as_mut_ptr() as usize
     })
 }
 #[cfg_attr(target_arch = "wasm32", no_mangle)]

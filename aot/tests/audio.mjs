@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { Pad, PcmQueue, forEachPageRun } from "../web/engine.mjs";
+import { AudioPacer, Pad, PcmQueue, forEachPageRun } from "../web/engine.mjs";
 import { Meter } from "./signal.mjs";
 const pad = new Pad();
 pad.update(0x800);
@@ -104,3 +104,15 @@ for (const mask of [
   assert(runs <= 5);
 }
 console.log("PASS incremental video page ranges");
+
+const clock = new AudioPacer();
+assert.equal(clock.adjust(10, 4410), 0);
+assert(clock.adjust(42, 4410) < 0);
+assert.equal(clock.adjust(200, 6615), 0);
+for (let i = 0; i < 601; i++) clock.adjust(8, 4410);
+assert.equal(clock.adjust(8, 4410), 0);
+assert.equal(clock.adjust(12, 0), -4);
+assert.equal(clock.adjust(12, 16384), 3);
+assert.equal(clock.adjust(45, null), 0);
+assert.equal(clock.adjust(10, 4410), 0);
+console.log("PASS bounded audio headroom and recovery");

@@ -27,7 +27,7 @@ Check the version in **More**. Use **Help → Check for updates** while online, 
 
 ## Check playback
 
-Open **More** during play to see the renderer, GPU composition share, frame submissions and audio underruns. Auto uses WebGPU when available and checks it against the software renderer. To compare rendering paths, choose **Software** under **Renderer on next start** and press **Reset**. Reset restarts playback.
+Open **More** during play to see the renderer, GPU composition share, frame submissions, CPU worker times and audio underruns. The CPU times show average and peak execution per field over the latest measurement interval. A 60 Hz field takes 16.7 ms. The audio queue can temporarily add up to 50 ms of headroom after a burst of slow fields. Auto uses WebGPU when available and checks it against the software renderer. To compare rendering paths, choose **Software** under **Renderer on next start** and press **Reset**. Reset restarts playback.
 
 ## Your files and saves
 

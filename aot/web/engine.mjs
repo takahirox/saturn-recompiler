@@ -309,11 +309,15 @@ export async function start(
     },
     // Live transport only. The rasterizer reads VDP1 command/texture
     // memory, VDP2 and registers. It never samples the intervening aperture.
-    publishVideo(out) {
+    publishVideo(out, flags) {
       const mask = rt.take_bg_dirty();
+      const plotMask = rt.take_plot_dirty();
+      if (flags) Atomics.store(flags, 5, plotMask);
       const plot = st(249),
         bg = st(250) + 0x80000;
-      out.set(bytes(rt, plot, 0x80000));
+      forEachPageRun(plotMask, (start, len) =>
+        out.set(bytes(rt, plot + start, len), start),
+      );
       forEachPageRun(mask, (start, len) =>
         out.set(bytes(rt, bg + start, len), 0x100000 + start),
       );
@@ -348,7 +352,7 @@ export async function start(
     },
   };
 }
-// VDP2 has 32 pages of 16 KiB. Collapse adjacent changes into one copy.
+// Each VDP has 32 pages of 16 KiB. Collapse adjacent changes into one copy.
 // Limit fragmentation by copying the remaining tail on the fifth run.
 export function forEachPageRun(mask, copy) {
   if (!mask) return;
@@ -378,11 +382,13 @@ export async function renderer(runtime) {
   ).exports;
   const input = v.video_input(),
     output = v.pixels();
-  return function (snapshot, captured, gpu = false, dirty) {
+  return function (snapshot, captured, gpu = false, dirty, plotDirty = -1) {
     const dst = bytes(v, input, snapshot.length);
     if (dirty === undefined) dst.set(snapshot);
     else {
-      dst.set(snapshot.subarray(0, 0x80000));
+      forEachPageRun(plotDirty, (start, len) =>
+        dst.set(snapshot.subarray(start, start + len), start),
+      );
       forEachPageRun(dirty, (start, len) =>
         dst.set(
           snapshot.subarray(0x100000 + start, 0x100000 + start + len),
@@ -405,7 +411,11 @@ export async function renderer(runtime) {
         w,
         h,
         packet,
-        sprites: new Indices(buffer, v.gpu_sprites(), w * h),
+        sprites: new Indices(
+          buffer,
+          v.gpu_sprites(),
+          (w >> packet[228]) * (h >> packet[229]),
+        ),
         vram: new Uint8Array(buffer, input + 0x100000, 0x80000),
       };
     }
@@ -456,6 +466,23 @@ export class Pad {
     if (!this.start) return this.bits;
     this.start--;
     return this.bits | 0x800;
+  }
+}
+
+// Estimate the audio consumed during bursts of slow fields. Build up to
+// three extra fields of headroom for the next burst, then release that
+// reserve over ten seconds. Only producer scheduling changes.
+export class AudioPacer {
+  debt = 0;
+  reserve = 0;
+  adjust(ms, buffered) {
+    if (buffered === null) {
+      this.debt = this.reserve = 0;
+      return 0;
+    }
+    this.debt = Math.min(2205, Math.max(0, this.debt + ms * 44.1 - 735));
+    this.reserve = Math.max(this.debt, this.reserve - 2205 / 600);
+    return Math.max(-4, Math.min(3, (buffered - 4410 - this.reserve) / 630));
   }
 }
 

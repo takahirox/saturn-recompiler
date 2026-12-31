@@ -1,4 +1,4 @@
-import { start, backupStore, Pad, PcmQueue } from "./engine.mjs";
+import { start, backupStore, Pad, PcmQueue, AudioPacer } from "./engine.mjs";
 const pad = new Pad();
 let step = false,
   dump,
@@ -175,9 +175,9 @@ onmessage = async ({ data }) => {
         },
       );
     }
-    const memory = new SharedArrayBuffer(20 + engine.st(12));
-    const flags = new Int32Array(memory, 0, 5),
-      video = new Uint8Array(memory, 20);
+    const memory = new SharedArrayBuffer(24 + engine.st(12));
+    const flags = new Int32Array(memory, 0, 6),
+      video = new Uint8Array(memory, 24);
     const worker = new Worker("./render.mjs", { type: "module" });
     await new Promise((ok, fail) => {
       worker.onerror = (e) => fail(Error(e.message));
@@ -200,6 +200,10 @@ onmessage = async ({ data }) => {
     };
     postMessage({ info: engine.info });
     const silence = new Int16Array(735 * 2);
+    const pacer = new AudioPacer();
+    let work = 0,
+      longest = 0,
+      measured = 0;
     let read = 0,
       progress = performance.now();
     let deadline = performance.now(),
@@ -234,6 +238,7 @@ onmessage = async ({ data }) => {
           last = deadline = performance.now();
           seq = Atomics.load(flags, 1);
           lastField = frame;
+          work = longest = measured = 0;
         }
         const single = step && paused;
         step = false;
@@ -242,11 +247,16 @@ onmessage = async ({ data }) => {
           events.push(frame, input);
           previous = input;
         }
+        const begin = performance.now();
         const f = (frame = engine.field(input));
+        const cost = performance.now() - begin;
+        work += cost;
+        longest = Math.max(cost, longest);
+        measured++;
         slotStarts += engine.st(248);
         directPeak = Math.max(directPeak, engine.st(247));
         if (!Atomics.load(flags, 0)) {
-          Atomics.store(flags, 4, engine.publishVideo(video));
+          Atomics.store(flags, 4, engine.publishVideo(video, flags));
           // Private display metadata, outside the guest's MMIO ranges.
           video[0x1813f9] = Number(progressive);
           Atomics.store(flags, 0, 1);
@@ -275,6 +285,8 @@ onmessage = async ({ data }) => {
               drawn,
               backend: Atomics.load(flags, 2),
               gpuFrames: Atomics.load(flags, 3),
+              executionMs: work / measured,
+              longestMs: longest,
               slotStarts,
               directPeak,
               progressive,
@@ -288,17 +300,18 @@ onmessage = async ({ data }) => {
                   : Math.round(((drawn - seq) * 1000) / (now - last)),
             },
           });
-          slotStarts = directPeak = 0;
+          slotStarts = directPeak = work = longest = measured = 0;
           last = now;
           seq = drawn;
           lastField = f;
         }
         if (err) return;
-        // Follow the consumer clock gently, keeping six fields of headroom.
-        const adjust =
-          queue && !muted && now - progress < 150
-            ? Math.max(-3, Math.min(3, (queue.buffered - 4410) / 630))
-            : 0;
+        const adjust = pacer.adjust(
+          now - begin,
+          queue && !single && !muted && now - progress < 150
+            ? queue.buffered
+            : null,
+        );
         deadline = Math.max(deadline + 1000 / 60 + adjust, now - 32);
         const delay = deadline - performance.now();
         if (delay < 2) tasks.port2.postMessage(0);

@@ -39,8 +39,8 @@ async function display(canvas, runtime, software) {
 
 onmessage = async ({ data: { runtime, memory, canvas, software } }) => {
   const draw = await renderer(runtime);
-  const flags = new Int32Array(memory, 0, 5),
-    data = new Uint8Array(memory, 20);
+  const flags = new Int32Array(memory, 0, 6),
+    data = new Uint8Array(memory, 24);
   const output = await display(canvas, runtime, software);
   postMessage("ready");
   // A posted task gives OffscreenCanvas a presentation opportunity between
@@ -52,7 +52,13 @@ onmessage = async ({ data: { runtime, memory, canvas, software } }) => {
   function pump() {
     Atomics.wait(flags, 0, 0);
     const dirty = Atomics.load(flags, 4);
-    const frame = draw(data, captured, output.gpu, dirty);
+    const frame = draw(
+      data,
+      captured,
+      output.gpu,
+      dirty,
+      Atomics.load(flags, 5),
+    );
     // Keep changes from intervening software fields for the next GPU draw.
     pending |= dirty;
     if (frame.packet) {

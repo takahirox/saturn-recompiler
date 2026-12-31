@@ -213,6 +213,12 @@ async function launch(replay) {
         s.fps === "…"
           ? "Measuring playback…"
           : s.rate + " fields/s · " + s.fps + " frames/s submitted";
+      $("execution-rate").textContent =
+        "CPU worker " +
+        s.executionMs.toFixed(1) +
+        " ms average · " +
+        s.longestMs.toFixed(1) +
+        " ms peak";
       $("audio-rate").textContent = muted
         ? "Audio muted"
         : audio.state !== "running"

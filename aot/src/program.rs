@@ -31,6 +31,12 @@ pub enum Spin {
     None,
     Count(u8),
     Poll(u8),
+    TestAdd {
+        addr: u8,
+        mask: u8,
+        counter: u8,
+        delta: i8,
+    },
     Idle,
 }
 impl Spin {
@@ -38,6 +44,31 @@ impl Spin {
         match words {
             [.., op, 0x8bfd] if op & 0xf0ff == 0x4010 => Self::Count((op >> 8 & 15) as u8),
             [.., op, 0x4011, 0x89fc] if op >> 8 == 0xc4 => Self::Poll(*op as u8),
+            // MOV.B @Ra,Rv / TST Rm,Rv / BT/S loop / ADD #k,Rc.
+            // The delay slot can advance a free-running counter only if
+            // neither the address nor the loop condition depends on it.
+            [.., load, test, 0x8dfc, add]
+                if load & 0xf00f == 0x6000 && test & 0xf00f == 0x2008 && add >> 12 == 7 =>
+            {
+                let addr = (load >> 4 & 15) as u8;
+                let value = (load >> 8 & 15) as u8;
+                let mask = (test >> 4 & 15) as u8;
+                let counter = (add >> 8 & 15) as u8;
+                if (test >> 8 & 15) as u8 != value
+                    || [addr, mask, counter].contains(&value)
+                    || counter == addr
+                    || counter == mask
+                {
+                    Self::None
+                } else {
+                    Self::TestAdd {
+                        addr,
+                        mask,
+                        counter,
+                        delta: *add as i8,
+                    }
+                }
+            }
             [.., 0xaffe, 9] => Self::Idle,
             _ => Self::None,
         }
@@ -57,6 +88,27 @@ pub fn code(a: u32) -> Option<usize> {
         0x6000000..=0x7ffffff => HIGH + (x & 0xfffff),
         _ => return None,
     })
+}
+// The common path links a few words at a time. Constant-width equality
+// lowers to integer loads in Wasm, including unaligned block entries.
+// Never compare outside the translated suffix, which may end at a patch.
+#[inline(always)]
+pub fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    debug_assert_eq!(a.len(), b.len());
+    let word = |v: &[u8]| u64::from_ne_bytes(v[..8].try_into().unwrap());
+    match a.len() {
+        2 => u16::from_ne_bytes(a.try_into().unwrap()) == u16::from_ne_bytes(b.try_into().unwrap()),
+        4 => u32::from_ne_bytes(a.try_into().unwrap()) == u32::from_ne_bytes(b.try_into().unwrap()),
+        6 => a[..4] == b[..4] && a[4..6] == b[4..6],
+        8 => word(a) == word(b),
+        n @ 9..=16 => word(a) == word(b) && word(&a[n - 8..]) == word(&b[n - 8..]),
+        n @ 17..=24 => {
+            word(a) == word(b)
+                && word(&a[8..]) == word(&b[8..])
+                && word(&a[n - 8..]) == word(&b[n - 8..])
+        }
+        _ => a == b,
+    }
 }
 // Some programs install a short routine from a pointer table by copying
 // consecutive longwords into a code slot. Split the destination and the
@@ -344,6 +396,18 @@ impl Program {
                 at += n;
             }
         }
+        // Aliases are word aligned. Use the low bit to indicate that
+        // this entry requires variant/template checks before an alias.
+        for i in p
+            .variants
+            .keys()
+            .copied()
+            .chain(p.copies.keys().map(|&p| p / 2))
+        {
+            if let Some(slot) = p.aliases.get_mut(i) {
+                *slot = 1;
+            }
+        }
         p.spins = p.blocks.iter().map(|(w, _)| Spin::detect(w)).collect();
         p.key = hash.finalize().into();
         p
@@ -369,39 +433,45 @@ impl Program {
     pub fn resolve(&mut self, pos: usize, ram: &[u8]) -> Option<u32> {
         let rec = self.entries[pos / 2];
         let len = (rec & 31) as usize * 2;
-        if len > 0 && self.originals[pos..pos + len] == ram[pos..pos + len] {
+        if len > 0 && same_bytes(&self.originals[pos..pos + len], &ram[pos..pos + len]) {
             return Some(rec);
         }
-        if let Some(&(alt, at, patch)) = self.variants.get(&(pos / 2)) {
-            if pos <= at
-                && at + 2 <= pos + len
-                && self.originals[pos..at] == ram[pos..at]
-                && ram[at..at + 2] == patch.to_be_bytes()
-                && self.originals[at + 2..pos + len] == ram[at + 2..pos + len]
-            {
-                return Some(alt);
+        let cached = self.aliases[pos / 2];
+        if cached & 1 != 0 {
+            if let Some(&(alt, at, patch)) = self.variants.get(&(pos / 2)) {
+                if pos <= at
+                    && at + 2 <= pos + len
+                    && self.originals[pos..at] == ram[pos..at]
+                    && ram[at..at + 2] == patch.to_be_bytes()
+                    && self.originals[at + 2..pos + len] == ram[at + 2..pos + len]
+                {
+                    return Some(alt);
+                }
+            }
+            if pos < LOW {
+                return None;
+            }
+            if let Some(templates) = self.copies.get(&pos) {
+                // Select the complete template before checking shorter suffix
+                // aliases. A shared NOP prefix is insufficient to identify it.
+                for &(src, bytes) in templates {
+                    let rec = self.entries[src / 2];
+                    let size = ((rec & 31) as usize * 2).max(bytes);
+                    if rec & 31 != 0 && self.originals[src..src + size] == ram[pos..pos + size] {
+                        return Some(rec);
+                    }
+                }
+                return None;
             }
         }
         if pos < LOW {
             return None;
         }
-        if let Some(templates) = self.copies.get(&pos) {
-            // Select the complete template before checking shorter suffix
-            // aliases. A shared NOP prefix is insufficient to identify it.
-            for &(src, bytes) in templates {
-                let rec = self.entries[src / 2];
-                let size = ((rec & 31) as usize * 2).max(bytes);
-                if rec & 31 != 0 && self.originals[src..src + size] == ram[pos..pos + size] {
-                    return Some(rec);
-                }
-            }
-            return None;
-        }
-        let alias = self.aliases[pos / 2] as usize;
+        let alias = (cached & !1) as usize;
         if alias != 0 {
             let rec = self.entries[alias / 2];
             let n = (rec & 31) as usize * 2;
-            if n != 0 && self.originals[alias..alias + n] == ram[pos..pos + n] {
+            if n != 0 && same_bytes(&self.originals[alias..alias + n], &ram[pos..pos + n]) {
                 return Some(rec);
             }
         }
@@ -411,7 +481,7 @@ impl Program {
             let rec = self.entries[a / 2];
             let len = ((rec & 31) as usize * 2).max(8);
             if self.originals[a..a + len] == ram[pos..pos + len] {
-                self.aliases[pos / 2] = a as u32;
+                self.aliases[pos / 2] = a as u32 | (cached & 1);
                 return Some(rec);
             }
         }
@@ -521,4 +591,43 @@ pub fn prs(data: &[u8], limit: usize) -> Option<Vec<u8>> {
 fn prs_overlap() {
     assert_eq!(prs(&[0x51, 1, 255, 0, 0], 4), Some(vec![1; 4]));
     assert_eq!(prs(&[0, 1], 5), None);
+}
+
+#[test]
+fn short_comparisons_cover_the_entire_suffix() {
+    let bytes = [123; 40];
+    for len in 1..=34 {
+        let mut copy = bytes;
+        for i in 0..=len {
+            copy[i] ^= 1;
+            assert_eq!(same_bytes(&bytes[..len], &copy[..len]), i == len);
+            copy[i] ^= 1;
+        }
+    }
+}
+#[test]
+fn independent_delay_slot_counter() {
+    let op = [0x6340, 0x2358, 0x8dfc, 0x76ff];
+    assert_eq!(
+        Spin::detect(&op),
+        Spin::TestAdd {
+            addr: 4,
+            mask: 5,
+            counter: 6,
+            delta: -1
+        }
+    );
+    for (index, word) in [
+        (0, 0x6330),
+        (1, 0x2338),
+        (1, 0x2258),
+        (2, 0x8dfb),
+        (3, 0x7301),
+        (3, 0x7401),
+        (3, 0x7501),
+    ] {
+        let mut conflict = op;
+        conflict[index] = word;
+        assert_eq!(Spin::detect(&conflict), Spin::None);
+    }
 }

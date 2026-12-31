@@ -158,7 +158,16 @@ try {
             0x100000 + (page + 1) * 16384,
           );
           const dirty = i ? 1 << page : -1;
-          const frame = draw(input, null, true, dirty);
+          // The sprite list lives in page zero. Retain it across fields
+          // with no writes and update only its color on alternating fields.
+          if (i & 1) data.setUint16(6, 0x801f + i);
+          const frame = draw(input, null, true, dirty, i ? i & 1 : -1);
+          if (
+            i % 4 === 2 &&
+            i % 3 !== 1 &&
+            frame.sprites.length !== (frame.w * frame.h) / 4
+          )
+            throw Error("Expected native sprite dimensions");
           frame.dirty = dirty;
           if (!frame.packet) throw Error("Software field " + i);
           try {

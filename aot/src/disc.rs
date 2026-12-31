@@ -3,16 +3,40 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 
 pub trait Media: Read + Seek {}
 impl<T: Read + Seek> Media for T {}
-type Source = BufReader<Box<dyn Media>>;
-// Seeking from the start discards all read-ahead, even when simply
-// skipping a raw sector header. Keep buffered bytes for sequential raw
-// reads. Compressed hunks use the CHD reader's own seek policy.
-fn raw_at(f: &mut Source, target: u64) -> std::io::Result<()> {
-    let pos = f.stream_position()?;
-    if let Ok(delta) = i64::try_from(i128::from(target) - i128::from(pos)) {
-        f.seek_relative(delta)
-    } else {
-        f.seek(SeekFrom::Start(target)).map(|_| ())
+// CHD seeks to an absolute offset for each compressed hunk. A regular
+// BufReader::seek discards the remaining buffer even on contiguous seeks.
+// Retain the same bounded read-ahead for compressed and raw media.
+struct Source(BufReader<Box<dyn Media>>);
+impl Read for Source {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // The CHD reader requests a full hunk in a single read. A hunk
+        // that straddles a buffer boundary must not look like a short file.
+        let mut filled = 0;
+        while filled < buf.len() {
+            match self.0.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if filled == 0 => return Err(e),
+                Err(_) => break,
+            }
+        }
+        Ok(filled)
+    }
+}
+impl Seek for Source {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        if let SeekFrom::Start(target) = pos {
+            let current = self.0.stream_position()?;
+            if let Ok(delta) = i64::try_from(i128::from(target) - i128::from(current)) {
+                self.0.seek_relative(delta)?;
+                return Ok(target);
+            }
+        }
+        self.0.seek(pos)
+    }
+    fn stream_position(&mut self) -> std::io::Result<u64> {
+        self.0.stream_position()
     }
 }
 enum Data {
@@ -45,7 +69,7 @@ pub fn be(b: &[u8]) -> u32 {
 }
 impl Disc {
     pub fn open(file: Box<dyn Media>) -> Res<Self> {
-        let mut f = BufReader::with_capacity(131072, file);
+        let mut f = Source(BufReader::with_capacity(131072, file));
         let mut b = [0; 40];
         f.read_exact(&mut b).map_err(|_| "header")?;
         let mut tracks = Vec::new();
@@ -85,7 +109,7 @@ impl Disc {
         let mut raw = [0u8; 2352];
         let (sector, default_offset) = match &mut self.data {
             Data::Raw(f, size, offset) => {
-                raw_at(f, lba as u64 * *size)
+                f.seek(SeekFrom::Start(lba as u64 * *size))
                     .and_then(|_| f.read_exact(&mut raw[..*size as usize]))
                     .map_err(|_| "sector")?;
                 (&raw[..*size as usize], *offset as usize)
@@ -249,6 +273,25 @@ fn sequential_raw_reads_keep_read_ahead() {
     assert!(d.sector(128, &mut buf).is_err());
 }
 #[test]
+fn absolute_hunk_seek_can_cross_a_buffer_boundary() {
+    let data: Vec<u8> = (0..100).collect();
+    let mut source = Source(BufReader::with_capacity(
+        16,
+        Box::new(std::io::Cursor::new(data)),
+    ));
+    let mut buf = [0; 10];
+    for pos in [0, 10, 15, 4, 48, 51, 94, 100, 110, 5] {
+        source.seek(SeekFrom::Start(pos)).unwrap();
+        let n = source.read(&mut buf).unwrap();
+        assert_eq!(n, 100usize.saturating_sub(pos as usize).min(10));
+        assert_eq!(source.stream_position().unwrap(), pos + n as u64);
+        for (i, b) in buf[..n].iter().enumerate() {
+            assert_eq!(*b, pos as u8 + i as u8);
+        }
+    }
+}
+
+#[test]
 fn bad_input() {
     assert!(Disc::open(Box::new(std::io::Cursor::new(vec![0; 39]))).is_err());
     let mut b = vec![0; 2048];
@@ -325,7 +368,7 @@ impl Disc {
         let mut raw = [0u8; 2352];
         let big = match &mut self.data {
             Data::Raw(f, 2352, _) => {
-                raw_at(f, u64::from(sector) * 2352)
+                f.seek(SeekFrom::Start(u64::from(sector) * 2352))
                     .and_then(|_| f.read_exact(&mut raw))
                     .map_err(|_| "audio sector")?;
                 false

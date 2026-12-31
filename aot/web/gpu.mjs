@@ -137,8 +137,10 @@ fn channels(c:u32)->vec3u {
     let line=2304u+y*3u;
     let eight=info[227]!=0u;
     let shift=select(1u,2u,eight);
-    let lane=(i&select(1u,3u,eight))*select(16u,8u,eight);
-    let s=(sprites[i>>shift]>>lane)&select(65535u,255u,eight);
+    let sx=info[228];
+    let dot=(y>>info[229])*(info[0]>>sx)+(x>>sx);
+    let lane=(dot&select(1u,3u,eight))*select(16u,8u,eight);
+    let s=(sprites[dot>>shift]>>lane)&select(65535u,255u,eight);
     let spctl=info[142];
     let kind=spctl&15u;
     let sw=(spctl&48u)==16u && kind>=2u && kind<=7u && (s&32768u)!=0u;
