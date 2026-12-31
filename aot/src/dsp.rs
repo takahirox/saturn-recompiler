@@ -1,5 +1,5 @@
-//! SCU program/data ports. Only a byte-identical image linked at build time
-//! can execute. The instruction generator lives in emit::dsp_code.
+//! SCU program/data ports. Every executed word must match a compiled
+//! word at the same program address. The instruction generator lives in emit::dsp_code.
 use crate::emit::PC;
 pub type Image = [u32; 256];
 pub const DATA: u32 = 32;
@@ -19,6 +19,8 @@ pub struct Dsp {
     pub missing: bool,
     pub budget: i32,
     pub base: usize,
+    split: usize,
+    tail: usize,
     addr: usize,
     ctrl: u32,
 }
@@ -33,6 +35,8 @@ impl Default for Dsp {
             missing: false,
             budget: 0,
             base: 0,
+            split: 256,
+            tail: 0,
             previous: 0,
             count: 0,
             addr: 0,
@@ -41,6 +45,34 @@ impl Default for Dsp {
     }
 }
 impl Dsp {
+    // A short upload can leave the previous program in the back of
+    // program RAM. Match both regions exactly, including any jump target
+    // across the join. Each Wasm function already uses its own word PC.
+    fn bind(&mut self, programs: &[Image]) -> bool {
+        if let Some(i) = programs.iter().position(|im| im == &self.ram) {
+            self.base = i * 256;
+            self.split = 256;
+            return true;
+        }
+        for (i, im) in programs.iter().enumerate() {
+            let Some(split) = im.iter().zip(&self.ram).position(|(a, b)| a != b) else {
+                continue;
+            };
+            if split == 0 || im[split - 1] >> 28 != 15 {
+                continue;
+            }
+            if let Some(j) = programs
+                .iter()
+                .position(|tail| tail[split..] == self.ram[split..])
+            {
+                self.base = i * 256;
+                self.split = split;
+                self.tail = j * 256;
+                return true;
+            }
+        }
+        false
+    }
     pub fn control(&mut self, v: u32, programs: &[Image]) {
         if v & 0x8000 != 0 {
             self.index = v as usize & 255;
@@ -50,14 +82,13 @@ impl Dsp {
         if v & EX == 0 {
             return;
         }
-        let Some(i) = programs.iter().position(|im| im == &self.ram) else {
+        if !self.bind(programs) {
             self.missing = true;
             if self.unknown.len() < 8 && !self.unknown.contains(&self.ram) {
                 self.unknown.push(self.ram);
             }
             return;
-        };
-        self.base = i * 256;
+        }
         self.r[PC as usize] = self.index as u32;
         self.r[NEXT as usize] = 256;
         self.r[HALT as usize] = 0;
@@ -106,7 +137,12 @@ impl Dsp {
         }
         self.count += 1;
         self.budget -= 1;
-        (offset + self.base + self.index) as i32
+        let base = if self.index < self.split {
+            self.base
+        } else {
+            self.tail
+        };
+        (offset + base + self.index) as i32
     }
 }
 
@@ -123,6 +159,26 @@ mod tests {
         assert!(!d.running);
         assert_eq!(d.status() & END, 0);
         assert_eq!(d.unknown.len(), 1);
+    }
+    #[test]
+    fn partial_upload_links_both_regions_at_their_original_addresses() {
+        let mut dsp = Dsp::default();
+        let mut first = [0xf0000000; 256];
+        first[0] = 0;
+        first[1] = 0xf8000000;
+        let programs = [first, [42; 256]];
+        dsp.ram = programs[1];
+        dsp.upload(first[0]);
+        dsp.upload(first[1]);
+        dsp.control(EX | 0x8000, &programs);
+        dsp.budget = 4;
+        let mut irq = 0;
+        assert_eq!(dsp.link(100, &mut irq), 100);
+        dsp.r[PC as usize] = 2;
+        assert_eq!(dsp.link(100, &mut irq), 358);
+        dsp.ram[255] = 1;
+        dsp.control(EX | 0x8000, &programs);
+        assert!(dsp.missing && !dsp.running);
     }
     #[test]
     fn exact_link_and_end_irq() {
