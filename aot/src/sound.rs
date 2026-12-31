@@ -105,6 +105,7 @@ fn sample_index(t: u64, start: u64, end: u64, mode: u16) -> Option<usize> {
 #[derive(Default, Clone, Copy)]
 pub struct Voice {
     on: bool,
+    exhausted: bool,
     phase: u64,
     stage: Stage,
     level: u32,
@@ -119,6 +120,16 @@ impl Voice {
                 ..Default::default()
             }
         }
+    }
+    fn position(&mut self, start: u64, end: u64, mode: u16) -> Option<usize> {
+        if self.exhausted {
+            return None;
+        }
+        let index = sample_index(self.phase >> 16, start, end, mode);
+        // Reaching LEA stops waveform access. Keep the key latch until
+        // key-off so a KYONEX for an unrelated slot cannot restart it.
+        self.exhausted = index.is_none();
+        index
     }
     fn envelope(&mut self, rates: u16, ctrl: u16, key: i32, looping: bool) -> i32 {
         if self.stage == Stage::Attack {
@@ -179,7 +190,7 @@ impl Audio {
         let slot = usize::from(self.selected);
         let base = BASE + 32 * slot;
         let voice = &self.voices[slot];
-        let position = if voice.on {
+        let position = if voice.on && !voice.exhausted {
             sample_index(
                 voice.phase >> 16,
                 u64::from(word(r, base + 4)),
@@ -398,9 +409,12 @@ impl Machine {
             };
             for (j, sample) in mix[..count].iter_mut().enumerate() {
                 let t = voice.phase >> 16;
-                let Some(ix) = sample_index(t, start, end, mode) else {
-                    voice.on = false;
-                    break;
+                let Some(ix) = voice.position(start, end, mode) else {
+                    voice.envelope(eg, ctrl, key, t >= start);
+                    if !voice.on {
+                        break;
+                    }
+                    continue;
                 };
                 let v0 = fetch(ix);
                 let v1 = sample_index(t + 1, start, end, mode)
@@ -499,6 +513,18 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn one_shot_needs_a_new_key_edge() {
+        let mut voice = Voice::default();
+        voice.key(true);
+        voice.phase = 10 << 16;
+        assert_eq!(voice.position(0, 10, 0), None);
+        voice.key(true);
+        assert_eq!(voice.position(0, 16, 0), None);
+        voice.key(false);
+        voice.key(true);
+        assert_eq!(voice.position(0, 16, 0), Some(0));
+    }
     #[test]
     fn cd_controls_and_final_output() {
         assert_eq!(return_gains(0x60ff), [32768, 0]);

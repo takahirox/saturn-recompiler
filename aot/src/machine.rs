@@ -4,7 +4,8 @@ pub const VDP2: usize = VIDEO + 0x100000;
 pub const CRAM: usize = VDP2 + 0x80000;
 pub const VREG: usize = CRAM + 4096;
 const V1REG: usize = VREG + 512;
-pub const SOUND: usize = V1REG + 512;
+const LINE_COLORS: usize = V1REG + 512;
+pub const SOUND: usize = LINE_COLORS + 256 * 16;
 const SCU: usize = SOUND + 0x81000;
 const SMPC: usize = SCU + 512;
 pub const BUP: usize = SMPC + 256;
@@ -15,7 +16,7 @@ const CD: usize = IO + 1024;
 // mode). Ordinary RAM accesses still bypass tags and cache replacement.
 const CACHE: usize = CD + 512;
 const TOTAL: usize = CACHE + 2 * 4096;
-pub const VIDEO_BYTES: usize = V1REG + 512 - VIDEO;
+pub const VIDEO_BYTES: usize = SOUND - VIDEO;
 #[derive(Default, Clone)]
 #[repr(C)]
 pub struct Cpu {
@@ -128,8 +129,37 @@ fn work_ram(a: u32) -> Option<usize> {
     }
 }
 
+// Timing tags only. The SH-2s share the data in RAM, but each pays
+// separately to refill a 16-byte line from the 16-bit low work RAM bus.
+// Instruction fetches and high work RAM contention are not modeled here.
+struct LowRamTiming([[u16; 4]; 64]);
+impl LowRamTiming {
+    fn read(&mut self, addr: u32, size: u32, ccr: u8) -> i32 {
+        if addr & 0x2000_0000 != 0 || ccr & 1 == 0 {
+            return if size == 4 { 14 } else { 7 };
+        }
+        let ways = if ccr & 8 == 0 { 4 } else { 2 };
+        let tags = &mut self.0[(addr as usize >> 4) & 63][..ways];
+        let tag = (addr >> 10) as u16;
+        if tags[0] == tag {
+            return 0;
+        }
+        if let Some(index) = tags.iter().position(|&x| x == tag) {
+            tags[..=index].rotate_right(1);
+            return 0;
+        }
+        if ccr & 4 == 0 {
+            tags.rotate_right(1);
+            tags[0] = tag;
+        }
+        56
+    }
+}
+
 pub struct Machine {
+    low_timing: [LowRamTiming; 2],
     start: SliceStart,
+    line_credit: i32,
     pub dsp: crate::dsp::Dsp,
     pub revision: u32,
     pub slot: crate::cartridge::Slot,
@@ -232,6 +262,52 @@ impl PlotBuffers {
         }
     }
 }
+// A map resource may contain its own SH-2 module. The directory stores
+// big-endian byte offsets and lengths, including unaligned file sections.
+// Admit the code section only when both entry pointers target work RAM
+// and it contains multiple routine boundaries.
+fn map_section(header: &[u8], size: u32) -> Option<(u32, u32)> {
+    let dir = header.get(..80)?;
+    let start = be(&dir[72..]);
+    let len = be(&dir[76..]);
+    (start >= 512
+        && start & 1 == 0
+        && (64..=16384).contains(&len)
+        && start.checked_add(len)? <= size)
+        .then_some((start, len))
+}
+fn executable_section(data: &[u8]) -> bool {
+    if data.len() < 64 {
+        return false;
+    }
+    let entry =
+        |p: usize| code(be(&data[p..])).is_some_and(|pc| (LOW..END).contains(&pc) && pc & 1 == 0);
+    entry(0)
+        && entry(4)
+        && data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|w| matches!(u16::from_be_bytes(**w), 0x4f22 | 0x2fe6 | 0xb))
+            .take(3)
+            .count()
+            == 3
+}
+#[test]
+fn map_section_rejects_short_overflow_and_non_code() {
+    let mut header = [0; 80];
+    header[72..76].copy_from_slice(&2012u32.to_be_bytes());
+    header[76..].copy_from_slice(&128u32.to_be_bytes());
+    assert_eq!(map_section(&header, 2140), Some((2012, 128)));
+    assert_eq!(map_section(&header, 2139), None);
+    header[72..76].copy_from_slice(&0xfffffff0u32.to_be_bytes());
+    assert_eq!(map_section(&header, u32::MAX), None);
+    assert!(!executable_section(&header));
+    header[..8].copy_from_slice(&[6, 0, 0, 10, 6, 0, 0, 12]);
+    header[10..16].copy_from_slice(&[0x4f, 0x22, 0x2f, 0xe6, 0, 11]);
+    assert!(executable_section(&header));
+}
+
 impl Machine {
     pub fn take_plot_dirty(&mut self) -> u32 {
         self.plots.take_dirty()
@@ -357,13 +433,24 @@ impl BootUnits {
             && !self.effects.iter().any(|p| p == fx)
         {
             self.effects.push(fx.to_vec());
+            if self.effects.len() == 1 && crate::fx::has_external_input(fx) {
+                for bank in crate::fx::packed_banks(&m.ram[SOUND..SOUND + 65536], fx) {
+                    if self.effects.len() < 6 && !self.effects.contains(&bank) {
+                        self.effects.push(bank);
+                    }
+                }
+            }
         }
         self.effects.len()
     }
     pub fn collect(&mut self, m: &Machine) -> bool {
         let mut changed = self.collect_sh2(m);
         self.collect_effects(m);
-        changed |= self.effects.iter().any(|v| !m.p.effects.contains(v));
+        changed |= self.effects.iter().any(|v| {
+            !m.p.effects
+                .iter()
+                .any(|old| crate::fx::same_pipeline(v, old))
+        });
         for image in &m.dsp.unknown {
             if self.dsp.len() < 8 && !self.dsp.contains(image) {
                 self.dsp.push(*image);
@@ -648,6 +735,35 @@ impl Machine {
                 unpacked.push(bytes)
             }
         }
+        let mut map_budget = 1024 * 1024;
+        for (_, at, n) in img
+            .files
+            .iter()
+            .filter(|(name, _, n)| *n >= 512 && name.to_ascii_uppercase().ends_with(".MDT"))
+            .take(512)
+        {
+            let Ok(header) = disc.region(*at, 80) else {
+                continue;
+            };
+            let Some((offset, len)) = map_section(&header, *n) else {
+                continue;
+            };
+            if len > map_budget {
+                continue;
+            }
+            map_budget -= len;
+            let Some(sector) = at.checked_add(offset / 2048) else {
+                continue;
+            };
+            let skip = offset % 2048;
+            let Ok(data) = disc.region(sector, skip + len) else {
+                continue;
+            };
+            let code = &data[skip as usize..];
+            if executable_section(code) && !unpacked.iter().any(|v| v == code) {
+                unpacked.push(code.to_vec());
+            }
+        }
         // Locate embedded 68k vector tables within program files too.
         for b in std::iter::once(&img.main).chain(unpacked.iter()) {
             if drivers.len() >= 4 {
@@ -694,6 +810,30 @@ impl Machine {
                         banks.push(bank.to_vec());
                     }
                 }
+            }
+        }
+        // Limit additional reads on local media. One extra sector covers
+        // a record split across two chunks.
+        let mut remaining = 8 * 1024 * 1024;
+        for (name, start, len) in &img.files {
+            let name = name.to_ascii_uppercase();
+            if !name.ends_with(".BIN")
+                || !["BGM", "SND", "SOUND"]
+                    .iter()
+                    .any(|part| name.contains(part))
+            {
+                continue;
+            }
+            let span = (*len).min(remaining);
+            remaining -= span;
+            for off in (0..span).step_by(1 << 20) {
+                let Some(lba) = start.checked_add(off / 2048) else {
+                    break;
+                };
+                let Ok(data) = disc.region(lba, (span - off).min((1 << 20) + 2048)) else {
+                    break;
+                };
+                crate::fx::embedded_banks(&data, &mut banks);
             }
         }
         let effects = crate::fx::with_banks(&units.effects, banks);
@@ -743,6 +883,8 @@ impl Machine {
             revision: 0,
             slot: Default::default(),
             start: SliceStart::default(),
+            low_timing: std::array::from_fn(|_| LowRamTiming([[0; 4]; 64])),
+            line_credit: 0,
             dirty_bg: u32::MAX,
             driver: 0,
             done: [0; 3],
@@ -777,6 +919,22 @@ impl Machine {
             ti: 0,
             tracing: false,
         })
+    }
+    pub fn grant_slice(&mut self, budget: i32, line: u32) {
+        // Both SH-2s share the same scanline. The scheduler grants either
+        // one long slice or a series of short, interleaved pairs.
+        if self.active == 0 {
+            if line < 263 {
+                self.line_credit = 0;
+            }
+            self.line_credit += budget;
+        }
+        let cpu = &mut self.cpus[self.active];
+        cpu.budget = budget + cpu.budget.min(0);
+        self.begin_slice();
+    }
+    fn line_cycle(&self) -> u32 {
+        (self.line_credit - self.cpus[self.active].budget).clamp(0, 1699) as u32
     }
     pub fn begin_slice(&mut self) {
         if self.active < 2 && !self.tracing && self.watch == 0 && self.boot.is_none() {
@@ -818,6 +976,10 @@ impl Machine {
     #[inline(always)]
     pub fn read(&mut self, a: u32, s: u32) -> u32 {
         if let Some(o) = work_ram(a) {
+            if o < HIGH && self.active < 2 && !self.dma {
+                let ccr = self.ram[IO + self.active * 512 + 0x92];
+                self.cpus[self.active].budget -= self.low_timing[self.active].read(a, s, ccr);
+            }
             return get(&self.ram, o, s);
         }
         self.bus_read(a, s)
@@ -863,11 +1025,11 @@ impl Machine {
         if a == 0xfffffe04 {
             return 0x84;
         }
-        if matches!(a, 0xfffffe12 | 0xfffffe13) {
-            let cpu = &self.cpus[self.active];
+        if a == 0xfffffe12 {
+            // Reading FRCH also latches FRCL across a scheduler boundary.
             let div = [8, 32, 128, 1][self.ram[IO + self.active * 512 + 0x16] as usize & 3];
             let ticks = ((self.field as u64 * 263 + self.line as u64) * 1700
-                + 1700u64.saturating_sub(cpu.budget.max(0) as u64))
+                + u64::from(self.line_cycle()))
                 / div;
             set(&mut self.ram, o - (a as usize & 1), ticks as u32, 2);
         }
@@ -888,11 +1050,7 @@ impl Machine {
             x if x & !1 == VREG + 4 => {
                 let v = if self.line >= self.visible() { 8 } else { 0 }
                     | ((self.field & 1) << 1)
-                    | if self.cpus[self.active].budget < 300 {
-                        4
-                    } else {
-                        0
-                    };
+                    | if self.line_cycle() > 1400 { 4 } else { 0 };
                 set(&mut self.ram, o & !1, v, 2)
             }
             x if x & !1 == VREG + 10 => set(&mut self.ram, o & !1, self.line, 2),
@@ -1098,6 +1256,10 @@ impl Machine {
     }
     fn internal(&mut self, off: usize) {
         let io = IO + self.active * 512;
+        if off == 0x92 && self.ram[io + 0x92] & 16 != 0 {
+            self.low_timing[self.active].0.fill([0; 4]);
+            self.ram[io + 0x92] &= !16;
+        }
         if off == 0x104 || off == 0x114 || off == 0x11c {
             let divisor = be(&self.ram[io + 0x100..]) as i32 as i64;
             let n = if off == 0x114 || off == 0x11c {
@@ -1454,6 +1616,20 @@ impl Machine {
         if self.active != 0 {
             return;
         }
+        // Capture the two color-offset banks and their routing at the
+        // start of each visible line. Timer handlers can change these
+        // during HBlank, including a final fade at the bottom of the field.
+        if self.line < 256 {
+            let dst = LINE_COLORS + self.line as usize * 16;
+            self.ram.copy_within(VREG + 0x110..VREG + 0x120, dst);
+            if self.line == 0 {
+                self.ram[V1REG + 0x1fa] = 0;
+            } else if self.line < self.visible()
+                && self.ram[dst..dst + 16] != self.ram[LINE_COLORS..LINE_COLORS + 16]
+            {
+                self.ram[V1REG + 0x1fa] = 1;
+            }
+        }
         self.drive.tick();
         for ch in 0..3 {
             if self.done[ch] != 0 {
@@ -1649,6 +1825,17 @@ impl Machine {
     }
 }
 
+#[test]
+fn low_ram_timing_distinguishes_line_fills_and_uncached_access() {
+    let mut t = LowRamTiming([[0; 4]; 64]);
+    assert_eq!(t.read(0x200000, 2, 1), 56);
+    assert_eq!(t.read(0x20000e, 2, 1), 0);
+    assert_eq!(t.read(0x20200010, 4, 1), 14);
+    assert_eq!(t.read(0x200010, 2, 0), 7);
+    assert_eq!(t.read(0x200010, 2, 5), 56);
+    assert_eq!(t.read(0x200010, 2, 1), 56);
+    assert_eq!(t.read(0x200010, 2, 1), 0);
+}
 #[test]
 fn spin_slices_match_single_steps() {
     for credit in 1..=106 {

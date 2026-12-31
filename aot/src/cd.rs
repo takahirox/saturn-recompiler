@@ -44,6 +44,7 @@ pub struct Drive {
     samples: Vec<[i16; 2]>,
     origin: u32,
     until: u32,
+    repeat_limit: u8,
     loops: u8,
     files: Vec<crate::disc::Record>,
     file_mode: bool,
@@ -110,6 +111,7 @@ impl Drive {
         self.pos = start;
         self.left = end.saturating_sub(start);
         self.loops = count;
+        self.repeat_limit = count;
         self.origin = start;
         self.until = end;
         self.playing = self.left > 0
@@ -327,7 +329,29 @@ impl Drive {
                     let index = ((total >> 8) & 255).wrapping_sub(1) as usize;
                     self.tracks.get(index).map_or(self.size + 150, |t| t.end)
                 };
-                self.play(addr, end, (c >> 8) as u8 & 15);
+                let mode = (c >> 8) as u8;
+                let repeat = if mode & 0x7f == 0x7f {
+                    self.repeat_limit
+                } else {
+                    mode & 15
+                };
+                // ST-162 §8.2.2: changing the play range with bit 7 set
+                // must not seek back to its start. The next unread sector
+                // and the sample cursor inside an audio sector stay live.
+                if mode & 0x80 != 0 && (addr..end).contains(&self.pos) {
+                    self.origin = addr;
+                    self.until = end;
+                    self.repeat_limit = repeat;
+                    self.loops = repeat;
+                    self.left = end - self.pos;
+                    self.file_mode = false;
+                    self.playing = self
+                        .tracks
+                        .get(self.track(self.pos))
+                        .is_some_and(|t| t.audio && self.pos >= t.start && self.pos < t.end);
+                } else {
+                    self.play(addr, end, repeat);
+                }
                 r = self.status()
             }
             0x11 => {
@@ -574,6 +598,26 @@ mod tests {
         assert!(cd.command(d))
     }
     #[test]
+    fn extend_play_without_repeating_buffered_sectors() {
+        let mut d = medium();
+        let mut cd = Drive::new(6);
+        send(&mut cd, &mut d, [0x1080, 150, 0x0280, 3]);
+        for _ in 0..210 {
+            cd.tick();
+        }
+        send(&mut cd, &mut d, [0x1080, 150, 0xff80, 5]);
+        assert_eq!((cd.pos, cd.left, cd.loops), (152, 3, 2));
+        for _ in 0..315 {
+            cd.tick();
+        }
+        assert_eq!(
+            cd.sectors[0].iter().map(|s| s.fad).collect::<Vec<_>>(),
+            [150, 151, 152, 153, 154]
+        );
+        send(&mut cd, &mut d, [0x1080, 150, 0x0080, 3]);
+        assert_eq!((cd.pos, cd.left, cd.loops), (150, 3, 0));
+    }
+    #[test]
     fn mixed_mode_xa_headers_sizes_and_transfer() {
         let mut raw = vec![0u8; 2352 * 3];
         raw[16..31].copy_from_slice(b"SEGA SEGASATURN");
@@ -696,6 +740,11 @@ fn audio_toc_position_repeat_and_pause() {
     assert_eq!(pcm[0], [16384, -16384]);
     assert_eq!(pcm[1176], pcm[0]);
     assert_eq!(cd.pos, 151);
+    cd.input = [0x1080, 151, 0xff80, 2];
+    assert!(cd.command(&mut disc));
+    assert_eq!((cd.sample, cd.loops), (1, 15));
+    assert!(cd.read_audio(&mut disc, &mut pcm[..1]));
+    assert_eq!(pcm[0], [0, 0]);
     cd.input = [0x1100, 0, 0, 0];
     assert!(cd.command(&mut disc));
     assert!(!cd.playing);

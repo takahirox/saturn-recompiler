@@ -370,7 +370,7 @@ impl View<'_> {
         };
         self.word(PAL + i) & 0x8000 != 0
     }
-    fn finish(&self, top: Dot, second: Dot, enable: bool) -> u32 {
+    fn finish(&self, top: Dot, second: Dot, enable: bool, colors: usize) -> u32 {
         let ctrl = self.reg(0xec);
         let p = if top.mix && enable {
             let weight = if ctrl & 0x200 != 0 {
@@ -382,7 +382,7 @@ impl View<'_> {
         } else {
             top.color
         };
-        self.adjust(top.bit, p)
+        self.adjust(top.bit, p, colors)
     }
 }
 
@@ -680,18 +680,29 @@ impl View<'_> {
         };
         (key != 0 || l.solid).then_some(color)
     }
-    fn adjust(&self, bit: usize, p: u32) -> u32 {
-        if self.reg(0x110) & bit == 0 {
+    fn raster_colors(&self) -> bool {
+        self.0[V + 0x3fa] != 0
+    }
+    fn color_base(&self, line: usize) -> usize {
+        if self.raster_colors() {
+            V + 0x400 + 16 * line
+        } else {
+            V + 0x110
+        }
+    }
+    fn adjust(&self, bit: usize, p: u32, colors: usize) -> u32 {
+        if self.word(colors) & bit == 0 {
             return p;
         }
-        let base = if self.reg(0x112) & bit == 0 {
-            0x114
-        } else {
-            0x11a
-        };
+        let base = colors
+            + if self.word(colors + 2) & bit == 0 {
+                4
+            } else {
+                10
+            };
         let mut out = 0xff000000;
         for i in 0..3 {
-            let d = ((self.reg(base + i * 2) as i16) << 7) >> 7;
+            let d = ((self.word(base + i * 2) as i16) << 7) >> 7;
             out |= ((((p >> (8 * i)) & 255) as i16 + d).clamp(0, 255) as u32) << (i * 8)
         }
         out
@@ -1236,6 +1247,22 @@ impl View<'_> {
         // selectors, not a 65,536-entry expansion of all sprite values.
         p[..4096].fill(0);
         let mut len = 4096;
+        if self.raster_colors() {
+            p[230] = len as u32;
+            p[231] = u32::from(tall);
+            for y in 0..h >> usize::from(tall) {
+                let base = self.color_base(y);
+                for i in 0..8 {
+                    let value = self.word(base + i * 2);
+                    p[len + i] = if i < 2 {
+                        value as u32
+                    } else {
+                        (((value as i16) << 7) >> 7) as u32
+                    };
+                }
+                len += 8;
+            }
+        }
         let mosaic = self.reg(0x22);
         let line_color = self.reg(0xe8) & 15;
         p[227] = (self.reg(0x200) & 1) as u32;
@@ -1389,6 +1416,7 @@ impl View<'_> {
         layers: &[Layer],
     ) -> bool {
         if self.reg(0xec) & 0x5f != 0
+            || self.raster_colors()
             || self.reg(0x110) & 127 != 0
             || self.reg(0x22) & 31 != 0
             || self.reg(0xe0) & 0x30 == 0x10
@@ -1551,6 +1579,7 @@ impl View<'_> {
         let mut rows = [[0u32; 704]; 4];
         let sw_enabled = self.reg(0xe0) & 0x30 == 0x10 && (2..=7).contains(&(self.reg(0xe0) & 15));
         for y in 0..h {
+            let colors = self.color_base(y >> usize::from(h >= 448));
             let mut row = base_layers;
             let layers = &mut row[..active];
             for layer in layers.iter_mut() {
@@ -1729,6 +1758,7 @@ impl View<'_> {
                     top,
                     second,
                     top.mix && !windows.hit(self.reg(0xd6) >> 8, x, sw),
+                    colors,
                 );
             }
         }
@@ -1981,6 +2011,31 @@ mod accuracy {
                 }
             }
         }
+    }
+    #[test]
+    fn raster_offsets_apply_to_both_rows_of_a_double_density_line() {
+        let mut d = vec![0; VIDEO_BYTES];
+        wr(&mut d, V, 0x80c0);
+        wr(&mut d, BG, 0x7fff);
+        d[V + 0x3fa] = 1;
+        wr(&mut d, V + 0x400, 32);
+        wr(&mut d, V + 0x404, 0x100);
+        wr(&mut d, V + 0x410, 32);
+        wr(&mut d, V + 0x412, 32);
+        wr(&mut d, V + 0x41c, 0x100);
+        let mut frame = vec![0; 704 * 512];
+        let mut sprites = vec![0; 704 * 512];
+        let view = View(&d);
+        view.draw(&mut frame, &mut sprites);
+        assert_eq!(
+            [frame[0], frame[320], frame[640], frame[960], frame[1280]],
+            [0xffffff00, 0xffffff00, 0xffff00ff, 0xffff00ff, 0xffffffff]
+        );
+        view.draw_field(&mut frame, &mut sprites, &mut Fields::default(), true);
+        let start = frame[230] as usize;
+        assert_eq!(frame[231], 1);
+        assert_eq!(frame[start + 2] as i32, -256);
+        assert_eq!(frame[start + 8 + 6] as i32, -256);
     }
     #[test]
     fn gpu_scanline_tables_share_a_packet_with_rotation_samples() {

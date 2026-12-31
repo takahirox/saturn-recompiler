@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-aot"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "chd",
  "sha2",

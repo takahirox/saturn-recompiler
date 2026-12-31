@@ -59,6 +59,10 @@ fn branch(op: u16) -> bool {
 fn delayed(op: u16) -> bool {
     branch(op) && !matches!(op >> 8, 0x89 | 0x8b | 0xc3) && op != 0x1b
 }
+pub fn ends_with_transfer(words: &[u16], n: usize) -> bool {
+    let op = words[n - 1];
+    branch(op) && (!delayed(op) || n < words.len())
+}
 pub fn span(words: &[u16]) -> (usize, usize) {
     for (i, &op) in words.iter().take(16).enumerate() {
         // End at every possible store so a code write takes effect before

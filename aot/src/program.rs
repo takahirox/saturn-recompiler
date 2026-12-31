@@ -14,6 +14,7 @@ pub struct Program {
     pub dsp: Vec<crate::dsp::Image>,
     pub effects: Vec<Vec<u8>>,
     pub external: Vec<bool>,
+    pub coefficients: Vec<Vec<u8>>,
     pub spins: Vec<Spin>,
     blocks: Vec<(Vec<u16>, usize)>,
     variants: HashMap<usize, (u32, usize, u16)>,
@@ -251,6 +252,162 @@ fn unrolled_copy_uses_only_static_table_entries() {
         assert_eq!(p.resolve(dst, &ram), None);
     }
 }
+// Find word copies into an instruction slot. The table is either local
+// (MOVA and a masked index), or loaded from a second pointer literal.
+fn patch_table(offset: usize, s: &[u8], bytes: &[u8]) -> Option<(usize, usize, usize)> {
+    let relative = |at: usize| ((offset + at + 4) & !3) + 4 * usize::from(s[at + 1]);
+    let pointer = |at| {
+        let pos = relative(at);
+        let raw = u32::from_be_bytes(bytes.get(pos..pos + 4)?.try_into().ok()?);
+        code(raw).filter(|p| (LOW..END).contains(p) && p & 1 == 0)
+    };
+    // AND #mask,R0 / MOV R0,Ri / SHLL Ri / MOVA table,R0 /
+    // MOV.W @(R0,Ri),Rv / MOV.L literal,R0 / MOV.W Rv,@R0.
+    if s[0] == 0xc9
+        && matches!(s[1], 1 | 3 | 7 | 15)
+        && s[2] >> 4 == 6
+        && s[3] == 3
+        && s[4] == (0x40 | (s[2] & 15))
+        && s[5] == 0
+        && s[6] == 0xc7
+        && s[8] >> 4 == 0
+        && s[9] == ((s[2] << 4) | 13)
+        && s[10] == 0xd0
+        && s[12] == 0x20
+        && s[13] == ((s[8] << 4) | 1)
+    {
+        return Some((pointer(10)?, relative(6), 2 * (1 + usize::from(s[1]))));
+    }
+    // MOV.L dst,Rd / MOV.L table,R0 / ADD Ri,Ri /
+    // MOV.W @(R0,Ri),R0 / MOV.W R0,@Rd. Limit this form to
+    // four choices, with a NOP slot at the end of the table.
+    if s[0] >> 4 == 13
+        && s[2] == 0xd0
+        && s[4] >> 4 == 3
+        && s[5] == ((s[4] << 4) | 12)
+        && s[6] == 0
+        && s[7] == ((s[4] << 4) | 13)
+        && s[8] == (0x20 | (s[0] & 15))
+        && s[9] == 1
+    {
+        let dst = pointer(0)?;
+        let src = pointer(2)?;
+        return Some((dst, src, 0));
+    }
+    None
+}
+// Compile the surrounding code for each possible table value. Relocated
+// modules can be page aligned at multiple addresses. Require that the
+// original word occurs in the table and use the ordinary exact linker.
+fn table_patches(base: usize, bytes: &[u8], out: &mut Vec<Vec<u8>>) {
+    for (offset, s) in bytes.windows(14).enumerate().step_by(2) {
+        if out.len() >= 128 {
+            break;
+        }
+        let Some((dst, start, len)) = patch_table(offset, s, bytes) else {
+            continue;
+        };
+        let first = if base >= CODE_END {
+            dst & 4095
+        } else if dst >= base {
+            dst - base
+        } else {
+            continue;
+        };
+        for at in (first..bytes.len().saturating_sub(1)).step_by(if base >= CODE_END {
+            4096
+        } else {
+            bytes.len()
+        }) {
+            let table = if len == 0 {
+                let Some(pos) = (at + start).checked_sub(dst) else {
+                    continue;
+                };
+                let Some(words) = bytes.get(pos..pos + 8) else {
+                    continue;
+                };
+                if !words.ends_with(&[0, 9]) {
+                    continue;
+                }
+                words
+            } else {
+                let Some(words) = bytes.get(start..start + len) else {
+                    continue;
+                };
+                words
+            };
+            let original = &bytes[at..at + 2];
+            if !table.as_chunks::<2>().0.iter().any(|w| w == original) {
+                continue;
+            }
+            let lo = at.saturating_sub(32);
+            let hi = (at + 36).min(bytes.len()) & !1;
+            for op in table.as_chunks::<2>().0 {
+                if op == original {
+                    continue;
+                }
+                let mut variant = bytes[lo..hi].to_vec();
+                variant[at - lo..at - lo + 2].copy_from_slice(op);
+                if !out.contains(&variant) {
+                    out.push(variant);
+                }
+                if out.len() == 128 {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn link_only_values_from_an_indexed_word_table() {
+    let mut image = vec![0; 128];
+    image[..14].copy_from_slice(&[
+        0xc9, 1, 0x63, 3, 0x43, 0, 0xc7, 6, 0x04, 0x3d, 0xd0, 7, 0x20, 0x41,
+    ]);
+    image[32..36].copy_from_slice(&[0x61, 0x23, 0x31, 0x2c]);
+    image[40..44].copy_from_slice(&0x06000044u32.to_be_bytes());
+    image[64..74].copy_from_slice(&[0x60, 0x23, 0x70, 1, 0x61, 0x23, 0, 11, 0, 9]);
+    for base in [HIGH, CODE_END + 2] {
+        let mut p = Program::new(&[(base, &image)], vec![], &[], &[]);
+        let mut ram = vec![0; CODE_END + 40];
+        ram[HIGH..HIGH + 128].copy_from_slice(&image);
+        let before = p.resolve(HIGH + 64, &ram).unwrap();
+        ram[HIGH + 68..HIGH + 70].copy_from_slice(&image[34..36]);
+        assert_ne!(before, p.resolve(HIGH + 64, &ram).unwrap());
+        ram[HIGH + 69] ^= 1;
+        assert_eq!(p.resolve(HIGH + 64, &ram), None);
+    }
+}
+
+#[test]
+fn indexed_word_copy_from_relocated_pointer_pair() {
+    let mut image = vec![0; 128];
+    image[..10].copy_from_slice(&[0xd2, 9, 0xd0, 10, 0x34, 0x4c, 0, 0x4d, 0x22, 1]);
+    image[32..40].copy_from_slice(&[0x62, 0x73, 0x32, 0x7c, 0x22, 0x7a, 0, 9]);
+    image[40..44].copy_from_slice(&0x06000044u32.to_be_bytes());
+    image[44..48].copy_from_slice(&0x06000020u32.to_be_bytes());
+    image[64..74].copy_from_slice(&[0x60, 0x23, 0x70, 1, 0, 9, 0, 11, 0, 9]);
+    let mut patches = vec![];
+    table_patches(CODE_END, &image, &mut patches);
+    assert_eq!(patches.len(), 3);
+    image[9] = 0;
+    patches.clear();
+    table_patches(CODE_END, &image, &mut patches);
+    assert!(patches.is_empty());
+}
+#[test]
+fn return_checks_delay_slot_but_not_adjacent_variables() {
+    let bytes = [0, 11, 0, 9, 0, 0, 0, 0];
+    let mut p = Program::new(&[(CODE_END, &bytes)], vec![], &[], &[]);
+    let mut ram = vec![0; CODE_END + 40];
+    ram[HIGH..HIGH + 4].copy_from_slice(&bytes[..4]);
+    ram[HIGH + 4] = 1;
+    assert_eq!(p.resolve(HIGH, &ram).unwrap() & 31, 2);
+    ram[HIGH + 3] = 8;
+    assert_eq!(p.resolve(HIGH, &ram), None);
+}
+
 impl Program {
     pub fn new(
         parts: &[(usize, &[u8])],
@@ -258,12 +415,22 @@ impl Program {
         dsp: &[crate::dsp::Image],
         effects: &[Vec<u8>],
     ) -> Self {
-        let size = parts
+        let mut size = parts
             .iter()
             .map(|(base, v)| base + v.len())
             .max()
             .unwrap_or(0)
             .max(CODE_END);
+        let mut patches = vec![];
+        for &(base, bytes) in parts {
+            table_patches(base, bytes, &mut patches);
+        }
+        let mut segments = parts.to_vec();
+        for patch in &patches {
+            size = (size + 1) & !1;
+            segments.push((size, patch));
+            size += patch.len();
+        }
         let mut p = Self {
             entries: vec![0; size / 2],
             validated: vec![0; END / 256 + 1],
@@ -273,8 +440,20 @@ impl Program {
             ..Self::default()
         };
         let mut hash = Sha256::new();
-        hash.update(b"orbit-rust-abi-13");
+        hash.update(b"orbit-rust-abi-14");
         p.effects = effects.to_vec();
+        p.coefficients = effects
+            .iter()
+            .map(|bytes| {
+                bytes
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, word)| (word[2] & 0x60 == 0x20).then_some(i as u8))
+                    .collect()
+            })
+            .collect();
         p.external = effects
             .iter()
             .map(|bytes| crate::fx::has_external_input(bytes))
@@ -303,7 +482,7 @@ impl Program {
             });
         }
         let mut known = HashMap::new();
-        for &(base, bytes) in parts {
+        for (base, bytes) in segments {
             hash.update((base as u32).to_le_bytes());
             hash.update((bytes.len() as u32).to_le_bytes());
             hash.update(bytes);
@@ -517,7 +696,19 @@ impl Program {
         for &origin in &self.reverse[first as usize] {
             let a = origin as usize;
             let rec = self.entries[a / 2];
-            let len = ((rec & 31) as usize * 2).max(8);
+            // A complete control transfer and its delay slot already
+            // identify the whole translated suffix. The next word may
+            // be a live variable. Retain the longer fingerprint for
+            // fall-through fragments and never accept a lone word.
+            let size = (rec & 31) as usize * 2;
+            let len = if (4..8).contains(&size) && {
+                let (words, n) = &self.blocks[(rec >> 10) as usize];
+                emit::ends_with_transfer(words, *n)
+            } {
+                size
+            } else {
+                size.max(8)
+            };
             if self.originals[a..a + len] == ram[pos..pos + len] {
                 self.aliases[pos / 2] = a as u32 | (cached & 1);
                 return Some(rec);

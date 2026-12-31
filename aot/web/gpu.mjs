@@ -196,8 +196,9 @@ fn channels(c:u32)->vec3u {
         let t=1u+select(front.ratio,second.ratio,(ctrl&512u)!=0u);
         c=select((c*(32u-t)+b*t)>>vec3u(5),min(c+b,vec3u(255)),(ctrl&256u)!=0u);
     }
-    if ((info[6]&front.bit)!=0u) {
-        let a=select(8u,11u,(info[7]&front.bit)!=0u);
+    let colors=select(6u,info[230]+8u*(y>>info[231]),info[230]!=0u);
+    if ((info[colors]&front.bit)!=0u) {
+        let a=colors+select(2u,5u,(info[colors+1u]&front.bit)!=0u);
         let offset=bitcast<vec3i>(vec3u(info[a],info[a+1u],info[a+2u]));
         c=vec3u(clamp(vec3i(c)+offset,vec3i(0),vec3i(255)));
     }
@@ -290,7 +291,7 @@ export async function createGpu() {
 // Two deterministic scenes exercise tile lookup, palette mirroring, windows,
 // high resolution, color offsets, sprites and a mixed bitmap. No user data.
 export async function checkGpu(gpu, draw, reference) {
-  const input = new Uint8Array(0x181400);
+  const input = new Uint8Array(0x182400);
   const data = new DataView(input.buffer);
   const reg = (off, value) => data.setUint16(0x181000 + off, value);
   let seed = 193;
@@ -299,9 +300,19 @@ export async function checkGpu(gpu, draw, reference) {
     input[i] = seed >>> 24;
   }
   for (const [address, word] of [
-    [0, 4], [6, 73], [12, 24], [14, 32], [16, 90], [18, 32],
-    [20, 90], [22, 70], [24, 24], [26, 70], [32, 0x8000],
-  ]) data.setUint16(address, word);
+    [0, 4],
+    [6, 73],
+    [12, 24],
+    [14, 32],
+    [16, 90],
+    [18, 32],
+    [20, 90],
+    [22, 70],
+    [24, 24],
+    [26, 70],
+    [32, 0x8000],
+  ])
+    data.setUint16(address, word);
   reg(0x200, 1);
   reg(0xe0, 12);
   reg(0xf0, 7);
@@ -325,6 +336,15 @@ export async function checkGpu(gpu, draw, reference) {
     reg(0x108, 15);
     reg(0x110, mixed ? 3 : 0);
     reg(0x114, 0x1ee);
+    if (mixed) {
+      input[0x1813fa] = 1;
+      for (let y = 0; y < 224; y++) {
+        reg(0x400 + y * 16, 3);
+        reg(0x402 + y * 16, y & 3);
+        reg(0x404 + y * 16, y - 112);
+        reg(0x40c + y * 16, 112 - y);
+      }
+    }
     const frame = draw(input, null, true);
     if (!frame.packet) throw Error("Expected a GPU frame");
     await gpu.verify(frame, reference(input).pixels);

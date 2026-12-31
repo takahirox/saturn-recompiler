@@ -225,9 +225,7 @@ pub fn prepare(cpu: usize, budget: i32, line: u32, field: u32) -> usize {
             m.event();
             m.capture_irq();
         }
-        let c = &mut m.cpus[cpu];
-        c.budget = budget + c.budget.min(0);
-        m.begin_slice();
+        m.grant_slice(budget, line);
         m.cpus[cpu].r.as_mut_ptr() as usize
     })
 }

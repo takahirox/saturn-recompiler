@@ -108,7 +108,7 @@ try {
         draw = await renderer(module);
       const gpu = await createGpu();
       if (!gpu) throw Error("WebGPU unavailable");
-      const input = new Uint8Array(0x181400),
+      const input = new Uint8Array(0x182400),
         data = new DataView(input.buffer);
       const reg = (offset, value) => data.setUint16(0x181000 + offset, value);
       let seed = 374;

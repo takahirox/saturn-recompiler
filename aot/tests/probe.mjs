@@ -230,6 +230,11 @@ for (const filename of process.argv.slice(2)) {
       ])
         rt.write(0x25b00000 + offset, value, 2);
     }
+    if (E.CHECK && name === "effects.iso" && f === 3) {
+      // Keep the pipeline, change the multiplier from COEF0 to COEF1.
+      rt.write(0x25b00702, 0x2000, 2);
+      rt.write(0x25b00806, 0x0200, 2);
+    }
     if (E.INPUT) {
       const event = E.INPUT.split(",")
         .map((a) => a.split("/").map(Number))
@@ -521,6 +526,21 @@ for (const filename of process.argv.slice(2)) {
         );
         rt.prepare(0, 0, 0, 10);
         assert.equal(video().getUint16(0), 0x4321);
+        // Two short grants belong to one line. FRCL is latched on FRCH.
+        const regs = rt.prepare(0, 106, 0, 0);
+        const spend = () =>
+          new DataView(rt.memory.buffer).setInt32(regs + 96, 0, true);
+        spend();
+        assert.equal(read(0xfffffe12, 1), 0);
+        rt.prepare(0, 106, 263, 0);
+        spend();
+        assert.equal(read(0xfffffe13, 1), 13);
+        assert.equal(read(0xfffffe12, 1), 0);
+        assert.equal(read(0xfffffe13, 1), 26);
+        assert.equal(read(0x25f80004, 2) & 4, 0);
+        rt.prepare(0, 1488, 263, 0);
+        spend();
+        assert.equal(read(0x25f80004, 2) & 4, 4);
         break;
       }
       case "cache.iso":
@@ -539,7 +559,7 @@ for (const filename of process.argv.slice(2)) {
         const pcm = new Int16Array(rt.memory.buffer, st(199), st(224));
         assert.equal(pcm.length, 1470);
         for (let j = 0; j < pcm.length; j++)
-          assert.equal(pcm[j], j % 2 === 0 ? 4096 : 0);
+          assert.equal(pcm[j], j % 2 === 0 ? (f > 3 ? 2048 : 4096) : 0);
         break;
       }
       case "dspio.iso":

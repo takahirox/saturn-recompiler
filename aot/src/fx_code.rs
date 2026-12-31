@@ -21,7 +21,7 @@ fn temp(f: &mut Function, index: u32) {
 fn sample(f: &mut Function) {
     w!(f;{LocalGet(0)} {LocalGet(SAMPLE)} (6) I32Shl I32Add)
 }
-fn step(f: &mut Function, [a, b, c, d]: [u32; 4]) {
+fn step(f: &mut Function, index: u32, [a, b, c, d]: [u32; 4]) {
     let input = b >> 6 & 63;
     match input {
         0..=31 => w!(f;[MEMS+input]),
@@ -70,7 +70,7 @@ fn step(f: &mut Function, [a, b, c, d]: [u32; 4]) {
     w!(f;{LocalSet(MULX)});
     match b >> 13 & 3 {
         0 => w!(f;{LocalGet(FRAC)}),
-        1 => w!(f;[COEF+(d>>9&63)]),
+        1 => w!(f;[COEF+index]),
         2 => w!(f;{LocalGet(YREG)} (11) I32ShrS),
         _ => w!(f;{LocalGet(YREG)} (4) I32ShrU (4095) I32And),
     }
@@ -152,9 +152,10 @@ pub fn render(programs: &[Vec<u8>]) -> Function {
         for t in [SUM, FRAC, YREG, ADDR, DELAY, DELAY2] {
             w!(f;(0) {LocalSet(t)})
         }
-        for word in program.as_chunks::<8>().0 {
+        for (index, word) in program.as_chunks::<8>().0.iter().enumerate() {
             step(
                 &mut f,
+                index as u32,
                 std::array::from_fn(|i| {
                     u32::from(u16::from_be_bytes([word[2 * i], word[2 * i + 1]]))
                 }),

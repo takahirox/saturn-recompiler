@@ -205,7 +205,7 @@ export async function start(
   try {
     for (;;) {
       const key =
-        "boot-v11/" +
+        "boot-v12/" +
         (cartridge ? "cart-" + cartridge + "/" : "") +
         passes +
         "/" +
@@ -321,7 +321,7 @@ export async function start(
       forEachPageRun(mask, (start, len) =>
         out.set(bytes(rt, bg + start, len), 0x100000 + start),
       );
-      out.set(bytes(rt, bg + 0x80000, 0x1400), 0x180000);
+      out.set(bytes(rt, bg + 0x80000, st(12) - 0x180000), 0x180000);
       return mask;
     },
     status: () => ({
@@ -439,6 +439,11 @@ export function advance(rt, game, f, pad) {
 // Run only code produced before this pass. End and discard the entire
 // inspection machine before building a new immutable module for playback.
 export function inspect(rt, game, limit = 240, onStep) {
+  // A first SCU program can be replaced at the transition into video.
+  // Keep the longer inspection window for discs that installed one.
+  if (limit >= 1024 && rt.stat(239)) {
+    limit = Math.max(limit, inspectionLimits.at(-1));
+  }
   for (let i = 0; i < limit; i++) {
     if (onStep && i % 60 === 0) onStep(i, limit);
     advance(rt, game, i, 0);
