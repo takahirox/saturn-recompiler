@@ -34,36 +34,58 @@ fn hidden(ctrl:u32, x:u32, line:u32, sw:bool) -> bool {
     }
     return both;
 }
+// Q26 split at bit 16. A line is at most 352 source dots, so the
+// fractional multiply and carry are exact even for negative steps.
+fn coordinate(i:u32, x:u32) -> u32 {
+    let carry = (info[i+1u]+x*info[i+3u])>>16u;
+    return (info[i]+x*info[i+2u]+carry)>>10u;
+}
 fn screen(n:u32, x:u32, y:u32) -> u32 {
-    if (info[n]==4u) {
+    let rotated=info[n]==4u;
+    let format=info[n+3u];
+    let width=info[n+4u];
+    var u=0u;
+    var v=0u;
+    if (rotated) {
         let dx=select(0u,1u,info[0]>=640u);
         let dy=select(0u,1u,info[1]>=448u);
-        return info[info[14]+(y>>dy)*(info[0]>>dx)+(x>>dx)];
+        let col=x>>dx;
+        let line=y>>dy;
+        let mode=info[232];
+        if (mode==0u) {return info[info[14]+line*(info[0]>>dx)+col];}
+        let row=info[14]+line*9u;
+        if (info[row]==0u) {return 0u;}
+        u=coordinate(row+1u,col);
+        v=coordinate(row+5u,col);
+        if (mode!=1u) {
+            let w=select(2048u<<info[n+8u],width,width!=0u);
+            let h=select(2048u<<info[n+9u],info[n+5u],width!=0u);
+            if (u>=select(w,512u,mode==4u) || v>=select(h,512u,mode==4u)) {return 0u;}
+        }
+    } else {
+        let rows=info[n+21u];
+        let r=select(n+13u,rows+y*4u,rows!=0u);
+        let vc=info[n+22u];
+        let mosaic=info[n+23u];
+        var sx=x;
+        var sy=y;
+        if (mosaic!=0u) {
+            sx-=sx%((mosaic&15u)+1u);
+            sy-=sy%((mosaic>>4u)+1u);
+        }
+        let fx=info[r];
+        var fy=info[r+1u]+sy*info[r+3u];
+        if (vc!=0u) {
+            let cell=(sx+((fx>>8u)&7u))>>3u;
+            let addr=(vc&0xffffffu)+cell*(vc>>24u);
+            fy+=((word(addr)&2047u)<<8u)+(word(addr+2u)>>8u);
+        }
+        u=(fx+sx*info[r+2u])>>8u;
+        v=fy>>8u;
     }
-    let format=info[n+3u];
-    let rows=info[n+21u];
-    let r=select(n+13u,rows+y*4u,rows!=0u);
-    let vc=info[n+22u];
-    let mosaic=info[n+23u];
-    var sx=x;
-    var sy=y;
-    if (mosaic!=0u) {
-        sx-=sx%((mosaic&15u)+1u);
-        sy-=sy%((mosaic>>4u)+1u);
-    }
-    let fx=info[r];
-    var fy=info[r+1u]+sy*info[r+3u];
-    if (vc!=0u) {
-        let cell=(sx+((fx>>8u)&7u))>>3u;
-        let addr=(vc&0xffffffu)+cell*(vc>>24u);
-        fy+=((word(addr)&2047u)<<8u)+(word(addr+2u)>>8u);
-    }
-    var u=(fx+sx*info[r+2u])>>8u;
-    var v=fy>>8u;
     var base=0u;
     var palette=0u;
     var dot=0u;
-    let width=info[n+4u];
     if (width!=0u) {
         base=info[n+10u]<<17u;
         palette=info[n+11u];
@@ -73,9 +95,10 @@ fn screen(n:u32, x:u32, y:u32) -> u32 {
         let pnc=info[n+7u];
         let pw=info[n+8u];
         let ph=info[n+9u];
-        let plane=((u>>(9u+pw))&1u)+2u*((v>>(9u+ph))&1u);
+        let cells=select(2u,4u,rotated);
+        let plane=((u>>(9u+pw))&(cells-1u))+cells*((v>>(9u+ph))&(cells-1u));
         let page=((u>>9u)&pw)+(((v>>9u)&ph)<<pw);
-        let map=(info[n+18u+plane/2u]>>(8u*(plane&1u)))&63u;
+        let map=(info[select(n+18u,233u,rotated)+plane/2u]>>(8u*(plane&1u)))&63u;
         let bits=9u-shift;
         let start=((info[n+10u]*64u+map)&(0xffffffffu<<(pw+ph)))+page;
         let cell=(((v&511u)>>shift)<<bits)+((u&511u)>>shift);

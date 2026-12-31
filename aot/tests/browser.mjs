@@ -135,7 +135,8 @@ try {
       reg(0xf0, 0x0707);
       reg(0xf8, 0x0305);
       const original = input.slice();
-      const count = 48;
+      const count = 48,
+        rotations = 16;
       try {
         for (let i = 0; i < count; i++) {
           reg(0, [0x8000, 0x8011, 0x81e3, 0x8002][i % 4]);
@@ -175,6 +176,37 @@ try {
           } catch (e) {
             throw Error("Case " + i + " " + e.message);
           }
+        }
+        // Use non-integral signed steps and both plane sizes. Compare
+        // against the full fixed-point software result at every dot.
+        input.set(original);
+        input.fill(0, 0x181000);
+        data.setUint16(0, 0x8000);
+        reg(0x20, 16);
+        reg(0xfc, 3);
+        for (let i = 0; i < 8; i++) reg(0x50 + i * 2, 0x0100 + i * 514);
+        for (let i = 0; i < rotations; i++) {
+          reg(0, i & 1 ? 0x81e3 : 0x8000);
+          reg(0xb0, i & 2 ? 3 : 0);
+          reg(0x3a, ((i & 3) << 10) | ((i >> 2) << 8));
+          reg(0x2a, [0x1000, 0x0100, 0x1200, 0x3200][(i ^ (i >> 2)) & 3]);
+          reg(0x38, i & 4 ? 0x8041 : 0);
+          input.fill(0, 0x100000, 0x100080);
+          for (const [offset, value] of [
+            [0, i & 8 ? -0x351013 : 0xcb4012],
+            [4, 0xded555],
+            [16, 0x10100],
+            [20, 0x114c0],
+            [24, -0x2c80],
+            [28, 0x10000],
+            [44, 0x10000],
+            [76, i & 4 ? -0xf749 : 0x10351],
+            [80, 0xc881],
+          ])
+            data.setInt32(0x100000 + offset, value);
+          const frame = draw(input, null, true);
+          if (!frame.packet?.[232]) throw Error("Missing rotation scanlines");
+          await gpu.verify(frame, reference(input).pixels);
         }
         if (bench) {
           input.set(original);
@@ -220,7 +252,7 @@ try {
       } finally {
         gpu.device.destroy();
       }
-      return { count, timings };
+      return { count: count + rotations, timings };
     }, process.env.BENCH_GPU === "1");
     if (verified.timings.length) console.table(verified.timings);
     console.log(

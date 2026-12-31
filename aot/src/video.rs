@@ -154,7 +154,7 @@ impl Span {
             self.fetch(view, x)
         }
     }
-    fn at(&self, x: usize, l: &Layer, coefficient: u32) -> Option<(usize, usize)> {
+    fn transform(&self, coefficient: u32) -> Option<([i64; 2], [i64; 2])> {
         let mut scale = self.scale;
         let mut center = self.center;
         if self.ctrl & 1 != 0 {
@@ -169,6 +169,43 @@ impl Span {
                 _ => center[0] = k << 2,
             }
         }
+        Some((center, scale))
+    }
+    // A line with a constant coefficient has an exact Q26 origin and
+    // increment. Send two limbs each, avoiding floats and 64-bit shader
+    // arithmetic. Keep extreme clipped coordinates on the scalar path.
+    fn encode(&self, row: &mut [u32], width: usize) -> bool {
+        if self.delta != 0 {
+            return false;
+        }
+        let Some((center, scale)) = self.transform(self.first) else {
+            row.fill(0);
+            return true;
+        };
+        row[0] = 1;
+        for axis in 0..2 {
+            let start = (center[axis] << 16) + self.start[axis] * scale[axis];
+            let step = self.step[axis] * scale[axis];
+            let end = start + step * (width as i64 - 1);
+            if self.overflow != 0
+                && [start, end]
+                    .iter()
+                    .any(|v| !(-(1i64 << 47)..1i64 << 47).contains(v))
+            {
+                return false;
+            }
+            let i = 1 + 4 * axis;
+            row[i..i + 4].copy_from_slice(&[
+                (start >> 16) as u32,
+                start as u32 & 65535,
+                (step >> 16) as u32,
+                step as u32 & 65535,
+            ]);
+        }
+        true
+    }
+    fn at(&self, x: usize, l: &Layer, coefficient: u32) -> Option<(usize, usize)> {
+        let (center, scale) = self.transform(coefficient)?;
         let axis = |i: usize| {
             ((center[i] + ((scale[i] * (self.start[i] + self.step[i] * x as i64)) >> 16)) >> 10)
                 as usize
@@ -1399,7 +1436,28 @@ impl View<'_> {
                 let stride = w >> usize::from(wide);
                 let rot = len;
                 p[14] = rot as u32;
-                len += stride * (h >> usize::from(tall));
+                let lines = h >> usize::from(tall);
+                let mode = self.reg(0xb0) & 3;
+                // Parameter switching and per-dot coefficients can change
+                // the selected map inside a line. Keep the full sampler.
+                // Mode 3 with an active parameter window is already
+                // handled by the full compositor in draw_field.
+                if matches!(mode, 0 | 3)
+                    && p[rot..rot + 9 * lines]
+                        .as_chunks_mut::<9>()
+                        .0
+                        .iter_mut()
+                        .enumerate()
+                        .all(|(line, row)| self.rotation_bank(line, 0).encode(row, stride))
+                {
+                    p[232] = (1 + (self.reg(0x3a) >> 10 & 3)) as u32;
+                    for i in 0..8 {
+                        p[233 + i] = self.reg(l.map_register + i * 2) as u32;
+                    }
+                    len += 9 * lines;
+                    continue;
+                }
+                len += stride * lines;
                 for (line, row) in p[rot..len].chunks_exact_mut(stride).enumerate() {
                     self.rotation_row(line, l, row);
                 }
@@ -2125,6 +2183,11 @@ mod accuracy {
         assert_eq!(frame[16 + 22], (8 << 24) + 0x1000);
         assert_eq!(frame[40 + 22], (8 << 24) + 0x1004);
         assert_eq!(frame[14], 4096 + 512 + 2 * 512 * 4);
+        assert_eq!(frame[232], 1);
+        assert_eq!(frame[15], frame[14] + 9 * 256);
+        wr(&mut d, V + 0xb0, 2);
+        View(&d).draw_field(&mut frame, &mut sprites, &mut Fields::default(), true);
+        assert_eq!(frame[232], 0);
         assert_eq!(frame[15], frame[14] + 352 * 256);
         // Rotation line color can depend on coefficient bits at each dot.
         wr(&mut d, V + 0xe8, 16);
