@@ -14,29 +14,40 @@ fn rgb(c: u16) -> u32 {
 type Point = (i32, i32);
 // VDP1 stores the neutral correction as 16 per channel. Interpolate the
 // correction on the two polygon edges before interpolating along a span.
-fn gouraud(base: usize, shade: [usize; 4], x: Point, y: Point) -> usize {
-    // Shading is quantized to five bits on the edges before the next
-    // interpolation. A very steep change can cross multiple levels per dot.
-    let mix = |a: i32, b: i32, (i, n): Point| {
-        let d = b - a;
-        if d == 0 {
-            return a;
-        }
-        a + d.signum()
-            * sample_axis(
-                i as usize,
-                n as usize + 1,
-                d.unsigned_abs() as usize + 1,
-                d < 0,
-            ) as i32
-    };
-    let mut result = base & 0x8000;
-    for shift in [0, 5, 10] {
+#[inline]
+fn shade_mix(a: i32, b: i32, (i, n): Point) -> i32 {
+    let d = b - a;
+    if d == 0 {
+        return a;
+    }
+    a + d.signum()
+        * sample_axis(
+            i as usize,
+            n as usize + 1,
+            d.unsigned_abs() as usize + 1,
+            d < 0,
+        ) as i32
+}
+// Edge colors are quantized before the horizontal interpolation. All dots
+// in a textured line, including diagonal bridges, share its edge pair.
+#[inline]
+fn shade_edges(shade: [usize; 4], y: Point) -> [Point; 3] {
+    [0, 5, 10].map(|shift: usize| {
         let [a, b, c, d] = shade.map(|v| ((v >> shift) & 31) as i32 - 16);
-        let diff = mix(mix(a, d, y), mix(b, c, y), x);
-        result |= ((((base >> shift) & 31) as i32 + diff).clamp(0, 31) as usize) << shift;
+        (shade_mix(a, d, y), shade_mix(b, c, y))
+    })
+}
+#[inline]
+fn shade_dot(base: usize, edges: [Point; 3], x: Point) -> usize {
+    let mut result = base & 0x8000;
+    for ((a, b), shift) in edges.into_iter().zip([0, 5, 10]) {
+        let diff = shade_mix(a, b, x);
+        result |= ((((base >> shift) & 31usize) as i32 + diff).clamp(0, 31) as usize) << shift;
     }
     result
+}
+fn gouraud(base: usize, shade: [usize; 4], x: Point, y: Point) -> usize {
+    shade_dot(base, shade_edges(shade, y), x)
 }
 
 // A reduction samples the centre of each destination interval. A stretch
@@ -79,6 +90,28 @@ fn lerp(p: Point, q: Point, i: i32, n: i32) -> Point {
     }
     let at = |x: i32, y: i32| x + ((y - x) * i + (y - x).signum() * (n / 2)) / n;
     (at(p.0, q.0), at(p.1, q.1))
+}
+// Integer error accumulation gives the same nearest-dot ties as lerp
+// without dividing both coordinates for every sample.
+#[inline]
+fn line(p: Point, q: Point, n: i32) -> impl Iterator<Item = (i32, Point)> {
+    let delta = (q.0 - p.0, q.1 - p.1);
+    let mut at = p;
+    let mut error = (n / 2, n / 2);
+    (0..=n).map(move |i| {
+        let dot = at;
+        error.0 += delta.0.abs();
+        error.1 += delta.1.abs();
+        if error.0 >= n {
+            error.0 -= n;
+            at.0 += delta.0.signum();
+        }
+        if error.1 >= n {
+            error.1 -= n;
+            at.1 += delta.1.signum();
+        }
+        (i, dot)
+    })
 }
 // Xsp, Ysp, dX, dY and the center have ten fractional bits. The
 // coefficient address uses the same precision, but the scale uses sixteen.
@@ -864,6 +897,8 @@ impl View<'_> {
                                     && kind == 2
                                     && (2..=4).contains(&format)
                                     && mode & 0x500 == 0;
+                                let direct =
+                                    !eight && kind == 2 && format == 5 && mode & 0x8503 == 0;
                                 let n = distance(a, d).max(distance(b, c));
                                 for j in 0..=n {
                                     let p = lerp(a, d, j, n);
@@ -881,25 +916,38 @@ impl View<'_> {
                                     if p.1.max(q.1) < 0 || p.1.min(q.1) > sys.1 {
                                         continue;
                                     }
-                                    // Indexed output needs no color math. For rows
-                                    // without an end-code counter, sample each texel
-                                    // once even when it covers a diagonal bridge.
-                                    if indexed && (!end || hss && m + 1 < tw as i32) {
-                                        let row = src
-                                            + (if cmd & 32 == 0 { ty } else { th - 1 - ty }) * tw;
-                                        let mask = ((1u16 << (4 + format)) - 1) as u8;
+                                    // Plain indexed and RGB replacement can share a
+                                    // sampled dot between the line and its bridge.
+                                    // Preserve the full end-code path when a marker
+                                    // could terminate this source row.
+                                    let row = if cmd & 32 == 0 || th == 0 {
+                                        ty
+                                    } else {
+                                        th - 1 - ty
+                                    } * tw;
+                                    let free = !end || hss && m + 1 < tw as i32;
+                                    if (direct || indexed)
+                                        && (free
+                                            || (m + 1 >= tw as i32
+                                                && (0..tw).all(|col| {
+                                                    if indexed {
+                                                        self.0[(src + row + col) & 0x7ffff] != 255
+                                                    } else {
+                                                        self.word((src + 2 * (row + col)) & 0x7fffe)
+                                                            != 0x7fff
+                                                    }
+                                                })))
+                                    {
+                                        let mask = (1usize << (4 + format)) - 1;
                                         let flip = cmd & 16 != 0;
-                                        let write = |x: i32, y: i32, v: u8| {
-                                            if (0..=sys.0).contains(&x) && (0..=sys.1).contains(&y)
-                                            {
-                                                Some((y as usize * w + x as usize, u16::from(v)))
-                                            } else {
-                                                None
-                                            }
+                                        let shaded = direct && mode & 4 != 0;
+                                        let edges = if shaded {
+                                            shade_edges(shade, (j, n))
+                                        } else {
+                                            [(0, 0); 3]
                                         };
                                         let mut prev = p;
-                                        for i in 0..=m {
-                                            let (x, y) = lerp(p, q, i, m);
+                                        for (i, (x, y)) in line(p, q, m) {
                                             let u = sample_column(
                                                 i as usize,
                                                 m as usize + 1,
@@ -908,37 +956,50 @@ impl View<'_> {
                                                 hss,
                                                 odd,
                                             );
-                                            let texel = self.0[(row
-                                                + if flip { tw - 1 - u } else { u })
-                                                & 0x7ffff];
-                                            let key = texel & mask;
-                                            if (!end || texel != 255)
-                                                && (key != 0 || mode & 64 != 0)
-                                            {
-                                                let color = key | (color as u8 & !mask);
-                                                if x != prev.0 && y != prev.1 {
-                                                    let bridge = if (q.0 > p.0) == (q.1 > p.1) {
-                                                        (prev.0, y)
-                                                    } else {
-                                                        (x, prev.1)
-                                                    };
-                                                    if let Some((k, v)) =
-                                                        write(bridge.0, bridge.1, color)
+                                            let texel = row + if flip { tw - 1 - u } else { u };
+                                            let value = if indexed {
+                                                let b = self.0[(src + texel) & 0x7ffff] as usize;
+                                                let key = b & mask;
+                                                if end && b == 255 || key == 0 && mode & 64 == 0 {
+                                                    None
+                                                } else {
+                                                    Some((key | (color & !mask)) as u8 as u16)
+                                                }
+                                            } else {
+                                                let b = self.word((src + 2 * texel) & 0x7fffe);
+                                                if end && b == 0x7fff
+                                                    || b & 0x8000 == 0 && mode & 64 == 0
+                                                {
+                                                    None
+                                                } else if shaded {
+                                                    Some(shade_dot(b, edges, (i, m)) as u16)
+                                                } else {
+                                                    Some(b as u16)
+                                                }
+                                            };
+                                            if let Some(dot) = value {
+                                                let mut write = |x: i32, y: i32| {
+                                                    if (0..=sys.0).contains(&x)
+                                                        && (0..=sys.1).contains(&y)
                                                     {
-                                                        out[k] = v;
+                                                        out[y as usize * w + x as usize] = dot;
+                                                    }
+                                                };
+                                                if x != prev.0 && y != prev.1 {
+                                                    if (q.0 > p.0) == (q.1 > p.1) {
+                                                        write(prev.0, y)
+                                                    } else {
+                                                        write(x, prev.1)
                                                     }
                                                 }
-                                                if let Some((k, v)) = write(x, y, color) {
-                                                    out[k] = v;
-                                                }
+                                                write(x, y);
                                             }
                                             prev = (x, y);
                                         }
                                         continue;
                                     }
                                     let mut prev = p;
-                                    for i in 0..=m {
-                                        let (x, y) = lerp(p, q, i, m);
+                                    for (i, (x, y)) in line(p, q, m) {
                                         let tx = if kind == 4 {
                                             0
                                         } else {
@@ -1863,7 +1924,21 @@ mod accuracy {
         }
     }
     #[test]
-    fn indexed_quads_match_full_clip_path() {
+    fn line_steps_match_coordinate_rounding() {
+        let start = (4, -13);
+        for x in -37..=37 {
+            for y in -37..=37 {
+                let end = (x, y);
+                let n = distance(start, end);
+                for (i, at) in line(start, end, n) {
+                    assert_eq!(at, lerp(start, end, i, n));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn textured_quads_match_full_clip_path() {
         let mut d = vec![0; VIDEO_BYTES];
         wr(&mut d, V + 0x200, 1);
         wr(&mut d, 6, 0xc0);
@@ -1873,10 +1948,15 @@ mod accuracy {
         for (i, b) in d[1024..1056].iter_mut().enumerate() {
             *b = if i % 6 == 0 { 255 } else { (i * 16) as u8 };
         }
+        wr(&mut d, 28, 144);
+        for (i, color) in [0, 0x4210, 0x2312, 0x7fff].into_iter().enumerate() {
+            wr(&mut d, 1152 + 2 * i, color);
+        }
         for flip in [0, 16, 32, 48] {
             wr(&mut d, 0, 2 | flip);
-            for fmt in 2u16..=4 {
-                for flags in [0x1000u16, 0x1040, 0x1080, 0x80, 0xc0] {
+            for fmt in 2u16..=5 {
+                wr(&mut d, V + 0x200, u16::from(fmt != 5));
+                for flags in [0x1000u16, 0x1040, 0x1080, 0x80, 0xc0, 0x1004, 0xc4, 4, 0] {
                     for (i, points) in [
                         [-2, 9, 6, -2, 29, 8, 1, 6],
                         [12, 1, 1, 8, 40, 7, 3, 2],

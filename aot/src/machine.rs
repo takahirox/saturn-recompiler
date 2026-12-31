@@ -910,8 +910,9 @@ impl Machine {
     #[inline(always)]
     pub fn write(&mut self, a: u32, v: u32, s: u32) {
         self.start.cancel();
-        if self.watch == 0 {
-            if let Some(o) = work_ram(a).filter(|&o| o + s as usize <= END) {
+        if let Some(o) = work_ram(a) {
+            self.p.invalidate(o, s as usize);
+            if self.watch == 0 && o + s as usize <= END {
                 set(&mut self.ram, o, v, s);
                 return;
             }
@@ -1166,11 +1167,17 @@ impl Machine {
                         self.ti += 1
                     }
                 }
-                for _ in 0..n {
-                    let value = self.read(src, sz);
-                    self.write(dst, value, sz);
-                    src = src.wrapping_add(inc(c >> 12 & 3));
-                    dst = dst.wrapping_add(inc(c >> 14 & 3));
+                let bytes = n * sz;
+                if (c >> 12) & 15 == 5 && self.video_dma(src, dst, bytes) {
+                    src += bytes;
+                    dst += bytes;
+                } else {
+                    for _ in 0..n {
+                        let value = self.read(src, sz);
+                        self.write(dst, value, sz);
+                        src = src.wrapping_add(inc(c >> 12 & 3));
+                        dst = dst.wrapping_add(inc(c >> 14 & 3));
+                    }
                 }
                 self.dma = false;
                 set(&mut self.ram, k, src, 4);
@@ -1178,6 +1185,35 @@ impl Machine {
                 set(&mut self.ram, k + 8, 0, 4);
             }
         }
+    }
+    // Both DMA controllers can stream work RAM into a single VRAM bank.
+    // No device reads, overlapping ranges, wraparound, or per-word events
+    // are possible here. Keep the controller's original completion timing.
+    fn video_dma(&mut self, src: u32, dst: u32, bytes: u32) -> bool {
+        if self.watch != 0 || dst >= 0x40000000 || bytes < 16 {
+            return false;
+        }
+        let Some(from) = work_ram(src) else {
+            return false;
+        };
+        if (from - LOW) % 0x100000 + bytes as usize > 0x100000 {
+            return false;
+        }
+        let (base, dirty) = match dst & 0x7ffffff {
+            0x5c00000..=0x5c7ffff => (VIDEO, &mut self.plots.writes),
+            0x5e00000..=0x5efffff => (VDP2, &mut self.dirty_bg),
+            _ => return false,
+        };
+        let offset = (dst & 0x7ffff) as usize;
+        let end = offset + bytes as usize;
+        if end > 0x80000 {
+            return false;
+        }
+        *dirty |= (u32::MAX << (offset >> 14)) & (u32::MAX >> (31 - ((end - 1) >> 14)));
+        self.start.cancel();
+        self.ram
+            .copy_within(from..from + bytes as usize, base + offset);
+        true
     }
     fn trigger_dma(&mut self, events: u32) {
         if events == 0 || self.dma {
@@ -1241,6 +1277,15 @@ impl Machine {
                 }
             }
             let step = if add & 7 == 0 { 0 } else { 1 << (add & 7) };
+            if step == 2
+                && add & 0x100 != 0
+                && left.is_multiple_of(4)
+                && self.video_dma(src, dst, left)
+            {
+                src += left;
+                dst += left;
+                left = 0;
+            }
             while left > 0 {
                 let width = if left >= 4 {
                     4
@@ -1476,6 +1521,7 @@ impl Machine {
         }
     }
     fn launch(&mut self) {
+        self.p.invalidate_all();
         let img = self.boot.take().unwrap();
         let base = code(img.load).unwrap();
         self.ram[HIGH + 0x2000..HIGH + 0x2000 + img.ip.len()].copy_from_slice(&img.ip);
@@ -1570,7 +1616,7 @@ impl Machine {
             return -1;
         }
         self.start.repeat(cpu);
-        let Some(rec) = code(pc).and_then(|pos| self.p.resolve(pos, &self.ram)) else {
+        let Some(rec) = code(pc).and_then(|pos| self.p.link(pos, &self.ram)) else {
             self.error = 2;
             return -1;
         };

@@ -19,6 +19,7 @@ pub struct Program {
     variants: HashMap<usize, (u32, usize, u16)>,
     copies: HashMap<usize, Vec<(usize, usize)>>,
     entries: Vec<u32>,
+    validated: Vec<u8>,
     aliases: Vec<u32>,
     originals: Vec<u8>,
     reverse: Vec<Vec<u32>>,
@@ -265,6 +266,7 @@ impl Program {
             .max(CODE_END);
         let mut p = Self {
             entries: vec![0; size / 2],
+            validated: vec![0; END / 256 + 1],
             aliases: vec![0; CODE_END / 2],
             originals: vec![0; size + 40],
             reverse: vec![vec![]; 65536],
@@ -427,6 +429,42 @@ impl Program {
             &self.dsp,
             &self.effects,
         )
+    }
+    #[inline(always)]
+    pub fn invalidate(&mut self, offset: usize, width: usize) {
+        self.validated[offset >> 8] = 0;
+        if (offset & 255) + width > 256 {
+            self.validated[(offset >> 8) + 1] = 0;
+        }
+    }
+    pub fn invalidate_all(&mut self) {
+        self.validated.fill(0);
+    }
+    // Only ordinary work RAM participates. Check a whole page on the
+    // first instruction fetch after a write. Mixed code/data pages and
+    // blocks spanning a page boundary keep the exact per-entry check.
+    #[inline(always)]
+    pub fn link(&mut self, pos: usize, ram: &[u8]) -> Option<u32> {
+        if (LOW..END).contains(&pos) {
+            let page = pos >> 8;
+            let state = &mut self.validated[page];
+            if *state == 0 {
+                let span = page * 256..(page + 1) * 256;
+                *state = if self.originals[span.clone()] == ram[span] {
+                    1
+                } else {
+                    2
+                };
+            }
+            if *state == 1 {
+                let rec = self.entries[pos / 2];
+                let len = (rec & 31) as usize * 2;
+                if len != 0 && (pos & 255) + len <= 256 {
+                    return Some(rec);
+                }
+            }
+        }
+        self.resolve(pos, ram)
     }
     // Resolve by exact bytes, also for code copied out of ROM. Never decode
     // instructions or create a new block here.
@@ -630,4 +668,27 @@ fn independent_delay_slot_counter() {
         conflict[index] = word;
         assert_eq!(Spin::detect(&conflict), Spin::None);
     }
+}
+
+#[test]
+fn page_validation_never_covers_another_page() {
+    let mut bytes = vec![0; 512];
+    bytes[254..262].copy_from_slice(&[0xe1, 11, 0xe2, 22, 0xaf, 0xfe, 0, 9]);
+    let mut p = Program::new(&[(HIGH + 254, &bytes[254..262])], vec![], &[], &[]);
+    let mut ram = vec![0; CODE_END + 40];
+    ram[HIGH..HIGH + 512].copy_from_slice(&bytes);
+    let start = HIGH + 254;
+    assert!(p.link(start, &ram).is_some());
+    assert!(p.link(start + 2, &ram).is_some());
+    assert_eq!(&p.validated[HIGH / 256..HIGH / 256 + 2], &[1, 1]);
+    p.invalidate(start + 2, 2);
+    ram[start + 2] = 0x12;
+    assert_eq!(p.link(start, &ram), None);
+    assert_eq!(p.link(start + 2, &ram), None);
+    ram[start + 2] = 0xe2;
+    p.invalidate(start, 4);
+    assert_eq!(&p.validated[HIGH / 256..HIGH / 256 + 2], &[0, 0]);
+    assert!(p.link(start + 2, &ram).is_some());
+    p.invalidate_all();
+    assert_eq!(p.validated[HIGH / 256 + 1], 0);
 }

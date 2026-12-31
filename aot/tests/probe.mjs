@@ -564,6 +564,34 @@ for (const filename of process.argv.slice(2)) {
         break;
       case "dma.iso":
         assert.equal(st(16), 0x19761231);
+        // A forward SH-2 transfer straddles the last two sprite pages.
+        rt.take_plot_dirty();
+        for (const [r, v] of [
+          [0, 0x06004080],
+          [4, 0x25c7bfe0],
+          [8, 16],
+          [12, 0x5a11],
+        ])
+          rt.write(0xffffff80 + r, v, 4);
+        assert.equal(read(0x25c7c01c), 0x19761231);
+        assert.equal(read(0xffffff80), 0x060040c0);
+        assert.equal(read(0xffffff84), 0x25c7c020);
+        assert.equal(rt.take_plot_dirty() >>> 0, 0xc0000000);
+        // The SCU splits longwords at a two-byte destination stride.
+        rt.take_bg_dirty();
+        for (const [r, v] of [
+          [0, 0x06004080],
+          [4, 0x05e03fe0],
+          [8, 64],
+          [12, 0x101],
+          [20, 0x10107],
+          [16, 1],
+        ])
+          rt.write(0x25fe0000 + r, v, 4);
+        assert.equal(read(0x25e0401c), 0x19761231);
+        assert.equal(read(0x25fe0000), 0x060040c0);
+        assert.equal(read(0x25fe0004), 0x05e04020);
+        assert.equal(rt.take_bg_dirty(), 3);
         break;
       case "sum.iso":
         assert.equal(read(0x6004100), 0x1a987290);
