@@ -53,8 +53,12 @@ fn screen(n:u32, x:u32, y:u32) -> u32 {
         let line=y>>dy;
         let mode=info[232];
         if (mode==0u) {return info[info[14]+line*(info[0]>>dx)+col];}
-        let row=info[14]+line*9u;
-        if (info[row]==0u) {return 0u;}
+        let first=info[14]+line*9u;
+        let header=info[first];
+        let second=header>>10u;
+        let split=(header>>1u)&511u;
+        let row=select(first,second,second!=0u && col>=split);
+        if ((info[row]&1u)==0u) {return 0u;}
         u=coordinate(row+1u,col);
         v=coordinate(row+5u,col);
         if (mode!=1u) {

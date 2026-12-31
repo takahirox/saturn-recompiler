@@ -213,6 +213,9 @@ async function launch(replay) {
         s.fps === "…"
           ? "Measuring playback…"
           : s.rate + " fields/s · " + s.fps + " frames/s submitted";
+      $("frame-time").textContent = s.timing
+        ? `Frame gap P95 ${s.timing.p95.toFixed(1)} ms · ${s.timing.late}/${s.timing.count} over 25 ms`
+        : "Measuring frame intervals…";
       $("execution-rate").textContent =
         "CPU worker " +
         s.executionMs.toFixed(1) +

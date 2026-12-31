@@ -37,7 +37,9 @@ async function display(canvas, runtime, software) {
   };
 }
 
-onmessage = async ({ data: { runtime, memory, canvas, software } }) => {
+onmessage = async ({
+  data: { runtime, memory, intervals, canvas, software },
+}) => {
   const draw = await renderer(runtime);
   const flags = new Int32Array(memory, 0, 6),
     presentation = new Float64Array(memory, 24, 1),
@@ -51,7 +53,9 @@ onmessage = async ({ data: { runtime, memory, canvas, software } }) => {
   const tasks = new MessageChannel();
   tasks.port1.onmessage = pump;
   const captured = () => Atomics.store(flags, 0, 0);
-  let pending = -1;
+  let pending = -1,
+    submitted = 0,
+    last = 0;
   function pump() {
     Atomics.wait(flags, 0, 0);
     const deadline = presentation[0];
@@ -79,6 +83,13 @@ onmessage = async ({ data: { runtime, memory, canvas, software } }) => {
     );
     if (delay > 0.25) Atomics.wait(timer, 0, 0, delay);
     output.show(frame);
+    const now = performance.now();
+    Atomics.store(
+      intervals,
+      submitted++ & 127,
+      Math.round((now - last) * 1000),
+    );
+    last = now;
     Atomics.store(flags, 2, frame.packet ? 2 : output.gpu ? 1 : 0);
     if (frame.packet) Atomics.add(flags, 3, 1);
     Atomics.add(flags, 1, 1);

@@ -171,14 +171,32 @@ impl Span {
         }
         Some((center, scale))
     }
-    // A line with a constant coefficient has an exact Q26 origin and
+    // Return the first source dot that crosses a Q10 table boundary.
+    // A single change allows two affine spans. More changes require the
+    // per-dot path. Negative steps cross strictly below the lower edge.
+    fn split(&self, width: usize) -> Option<usize> {
+        if self.delta == 0 {
+            return Some(width);
+        }
+        let last = self.address + self.delta * (width as i64 - 1);
+        match ((last >> 10) - (self.address >> 10)).abs() {
+            0 => Some(width),
+            1 => {
+                let fraction = (self.address & 1023) as usize;
+                Some(if self.delta > 0 {
+                    (1024 - fraction).div_ceil(self.delta as usize)
+                } else {
+                    fraction / (-self.delta) as usize + 1
+                })
+            }
+            _ => None,
+        }
+    }
+    // A span with a constant coefficient has an exact Q26 origin and
     // increment. Send two limbs each, avoiding floats and 64-bit shader
     // arithmetic. Keep extreme clipped coordinates on the scalar path.
-    fn encode(&self, row: &mut [u32], width: usize) -> bool {
-        if self.delta != 0 {
-            return false;
-        }
-        let Some((center, scale)) = self.transform(self.first) else {
+    fn encode(&self, row: &mut [u32], width: usize, coefficient: u32) -> bool {
+        let Some((center, scale)) = self.transform(coefficient) else {
             row.fill(0);
             return true;
         };
@@ -1312,6 +1330,38 @@ impl View<'_> {
                 .unwrap_or(0);
         }
     }
+    fn rotation_table(
+        &self,
+        dst: &mut [u32],
+        base: usize,
+        width: usize,
+        lines: usize,
+    ) -> Option<usize> {
+        // Reserve a fixed entry per scanline and append only the required
+        // second spans. Both transforms use the original column index.
+        let mut end = base + lines * 9;
+        for line in 0..lines {
+            let span = self.rotation_bank(line, 0);
+            let split = span.split(width)?;
+            let start = base + line * 9;
+            if !span.encode(&mut dst[start..start + 9], width, span.first) {
+                return None;
+            }
+            if split < width {
+                let next = span.fetch(self, split);
+                if next != span.first {
+                    if !span.encode(&mut dst[end..end + 9], width, next) {
+                        return None;
+                    }
+                    // Bit 0 is visibility, bits 1..9 are the split column,
+                    // and bits 10..31 address the second transform.
+                    dst[start] |= ((end as u32) << 10) | ((split as u32) << 1);
+                    end += 9;
+                }
+            }
+        }
+        Some(end)
+    }
     // Packet ABI shared with gpu.mjs. Only prepared video data crosses
     // this boundary. CPU state, including field history, stays in Wasm.
     fn packet(&self, p: &mut [u32], w: usize, h: usize, layers: &[Layer]) {
@@ -1438,23 +1488,19 @@ impl View<'_> {
                 p[14] = rot as u32;
                 let lines = h >> usize::from(tall);
                 let mode = self.reg(0xb0) & 3;
-                // Parameter switching and per-dot coefficients can change
-                // the selected map inside a line. Keep the full sampler.
-                // Mode 3 with an active parameter window is already
-                // handled by the full compositor in draw_field.
-                if matches!(mode, 0 | 3)
-                    && p[rot..rot + 9 * lines]
-                        .as_chunks_mut::<9>()
-                        .0
-                        .iter_mut()
-                        .enumerate()
-                        .all(|(line, row)| self.rotation_bank(line, 0).encode(row, stride))
-                {
+                // Parameter switching can select a different map. Mode 3
+                // with an active parameter window uses the full compositor.
+                let table = if matches!(mode, 0 | 3) {
+                    self.rotation_table(p, rot, stride, lines)
+                } else {
+                    None
+                };
+                if let Some(end) = table {
                     p[232] = (1 + (self.reg(0x3a) >> 10 & 3)) as u32;
                     for i in 0..8 {
                         p[233 + i] = self.reg(l.map_register + i * 2) as u32;
                     }
-                    len += 9 * lines;
+                    len = end;
                     continue;
                 }
                 len += stride * lines;
@@ -2017,6 +2063,35 @@ fn skewed_edges_and_full_height() {
     assert_eq!(pixels[20 * 704 + 22], rgb(0));
     assert_eq!(pixels[10 * 704 + 78], rgb(0));
 }
+#[test]
+fn coefficient_split_matches_signed_per_dot_addressing() {
+    let data = vec![0; VIDEO_BYTES];
+    let mut span = View(&data).rotation_bank(0, 0);
+    for width in [320, 352] {
+        for address in [-2048, -2047, -11, 0, 1, 511, 512, 1023, 1024, 3071] {
+            for delta in -9..=9 {
+                span.address = address;
+                span.delta = delta;
+                let mut prior = address >> 10;
+                let mut changes = vec![];
+                for x in 1..width {
+                    let index = (address + delta * x as i64) >> 10;
+                    if index != prior {
+                        changes.push(x);
+                    }
+                    prior = index;
+                }
+                let expected = match changes.as_slice() {
+                    [] => Some(width),
+                    [x] => Some(*x),
+                    _ => None,
+                };
+                assert_eq!(span.split(width), expected);
+            }
+        }
+    }
+}
+
 #[test]
 fn rotation_identity() {
     let mut data = vec![0; VIDEO_BYTES];

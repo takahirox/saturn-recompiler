@@ -507,6 +507,22 @@ export class PresentationClock {
   }
 }
 
+// The renderer publishes the submission count after the interval. Leave
+// eight spare positions for concurrent writes during the periodic read.
+export function submissionStats(intervals, drawn, start) {
+  const count = Math.min(120, drawn - start - 1);
+  if (count < 1) return null;
+  const samples = new Uint32Array(count);
+  let late = 0;
+  for (let i = 0; i < count; ++i) {
+    const us = Atomics.load(intervals, (drawn - i - 1) & 127);
+    samples[i] = us;
+    if (us > 25000) late++;
+  }
+  samples.sort();
+  return { count, late, p95: samples[Math.ceil(count * 0.95) - 1] / 1000 };
+}
+
 // Single producer (CPU worker) and single consumer (audio rendering thread).
 // Counters are stereo frame offsets modulo 2^32. Publish the write cursor
 // after the data and the read cursor after all interpolation reads.

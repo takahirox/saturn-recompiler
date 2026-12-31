@@ -364,6 +364,7 @@ try {
     document.querySelector("#video-rate").textContent.includes("fields/s"),
   );
   assert.match(await mobile.innerText("#video-rate"), /fields\/s/);
+  assert.match(await mobile.innerText("#frame-time"), /P95 [0-9.]+ ms/);
   assert.match(await mobile.innerText("#video-mode"), /WebGPU|Canvas 2D/);
   if (process.env.SHOTS)
     await mobile.screenshot({ path: "build/pages/settings.png" });

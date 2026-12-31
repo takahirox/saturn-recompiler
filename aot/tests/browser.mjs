@@ -136,7 +136,8 @@ try {
       reg(0xf8, 0x0305);
       const original = input.slice();
       const count = 48,
-        rotations = 16;
+        rotations = 16,
+        splits = 8;
       try {
         for (let i = 0; i < count; i++) {
           reg(0, [0x8000, 0x8011, 0x81e3, 0x8002][i % 4]);
@@ -208,6 +209,32 @@ try {
           if (!frame.packet?.[232]) throw Error("Missing rotation scanlines");
           await gpu.verify(frame, reference(input).pixels);
         }
+        // Cross a table entry at column 137, including transitions to
+        // and from a transparent coefficient. Preserve absolute X on both
+        // sides of the split.
+        reg(0x3a, 0);
+        reg(0x2a, 0x1200);
+        for (let i = 0; i < splits; ++i) {
+          const direction = i & 1 ? -1 : 1;
+          reg(0xb4, 1 | ((i & 3) << 2));
+          data.setUint32(
+            0x100054,
+            ((4096 << 10) + (direction < 0 ? 136 : 887)) << 6,
+          );
+          data.setInt32(0x10005c, direction * 64);
+          data.setUint32(0x104000, i === 4 ? 0x80000000 : 0xf648);
+          data.setUint32(
+            0x104000 + direction * 4,
+            i === 5 ? 0x80000000 : 0x11499,
+          );
+          const frame = draw(input, null, true);
+          if (
+            !frame.packet?.[232] ||
+            ((frame.packet[frame.packet[14]] >> 1) & 511) !== 137
+          )
+            throw Error("Missing coefficient split");
+          await gpu.verify(frame, reference(input).pixels);
+        }
         if (bench) {
           input.set(original);
           // Compare the software-composed upload with shader composition.
@@ -252,7 +279,7 @@ try {
       } finally {
         gpu.device.destroy();
       }
-      return { count: count + rotations, timings };
+      return { count: count + rotations + splits, timings };
     }, process.env.BENCH_GPU === "1");
     if (verified.timings.length) console.table(verified.timings);
     console.log(

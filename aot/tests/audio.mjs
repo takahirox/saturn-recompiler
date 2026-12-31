@@ -4,6 +4,7 @@ import {
   Pad,
   PcmQueue,
   PresentationClock,
+  submissionStats,
   forEachPageRun,
 } from "../web/engine.mjs";
 import { Meter } from "./signal.mjs";
@@ -139,3 +140,27 @@ assert.equal(display.delay(8200, 8202), 0);
 assert.equal(display.delay(0, 8220), 0);
 assert.equal(display.delay(8230, 8232), 0);
 console.log("PASS bounded presentation delay, late fields and pause reset");
+
+const intervals = new Uint32Array(new SharedArrayBuffer(128 * 4));
+intervals.fill(16667);
+assert.equal(submissionStats(intervals, 101, 100), null);
+intervals[100] = 500000;
+assert.deepEqual(submissionStats(intervals, 102, 100), {
+  count: 1,
+  late: 0,
+  p95: 16.667,
+});
+intervals.fill(26000, 0, 6);
+intervals[127] = 25000;
+assert.deepEqual(submissionStats(intervals, 134, 110), {
+  count: 23,
+  late: 6,
+  p95: 26,
+});
+intervals[100] = 16667;
+assert.deepEqual(submissionStats(intervals, 134, 0), {
+  count: 120,
+  late: 6,
+  p95: 25,
+});
+console.log("PASS submission timing, pause boundaries and sample wrap");

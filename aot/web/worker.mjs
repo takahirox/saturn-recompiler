@@ -1,4 +1,11 @@
-import { start, backupStore, Pad, PcmQueue, AudioPacer } from "./engine.mjs";
+import {
+  start,
+  backupStore,
+  Pad,
+  PcmQueue,
+  AudioPacer,
+  submissionStats,
+} from "./engine.mjs";
 const pad = new Pad();
 let step = false,
   dump,
@@ -179,12 +186,19 @@ onmessage = async ({ data }) => {
     const flags = new Int32Array(memory, 0, 6),
       presentation = new Float64Array(memory, 24, 1),
       video = new Uint8Array(memory, 32);
+    const intervals = new Uint32Array(new SharedArrayBuffer(128 * 4));
     const worker = new Worker("./render.mjs", { type: "module" });
     await new Promise((ok, fail) => {
       worker.onerror = (e) => fail(Error(e.message));
       worker.onmessage = ok;
       worker.postMessage(
-        { runtime: engine.runtime, memory, canvas, software: data.software },
+        {
+          runtime: engine.runtime,
+          memory,
+          intervals,
+          canvas,
+          software: data.software,
+        },
         [canvas],
       );
     });
@@ -210,6 +224,7 @@ onmessage = async ({ data }) => {
     let deadline = performance.now(),
       last = deadline,
       seq = 0,
+      resumed = 0,
       lastField = frame,
       slotStarts = 0,
       directPeak = 0;
@@ -237,7 +252,7 @@ onmessage = async ({ data }) => {
         if (restartMeter) {
           restartMeter = false;
           last = deadline = performance.now();
-          seq = Atomics.load(flags, 1);
+          resumed = seq = Atomics.load(flags, 1);
           lastField = frame;
           work = longest = measured = 0;
         }
@@ -287,6 +302,9 @@ onmessage = async ({ data }) => {
             state: {
               ...engine.status(),
               drawn,
+              timing: single
+                ? null
+                : submissionStats(intervals, drawn, resumed),
               backend: Atomics.load(flags, 2),
               gpuFrames: Atomics.load(flags, 3),
               executionMs: work / measured,
