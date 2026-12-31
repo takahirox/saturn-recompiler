@@ -46,6 +46,21 @@ impl Cpu {
                     return;
                 }
             }
+            (Spin::MaskedPoll { addr, mask }, 4) => {
+                let a = self.r[addr as usize];
+                // The other CPU can set ICF only between slices. Low RAM
+                // has a separate bus timing charge and must be read normally.
+                let offset = if a == 0xfffffe11 {
+                    IO + cpu * 512 + 17
+                } else if let Some(o) = work_ram(a).filter(|&o| o >= HIGH) {
+                    o
+                } else {
+                    return;
+                };
+                if ram[offset] & mask != 0 {
+                    return;
+                }
+            }
             (
                 Spin::TestAdd {
                     addr,
@@ -108,7 +123,9 @@ impl SliceStart {
         let cycles = self.credit - c.budget;
         self.cancel();
         // Leave the last block (and any overrun) to the normal dispatcher.
-        if cycles < c.budget && self.regs == c.r[..ENTRY as usize] {
+        // Check whole registers. A bytewise Wasm memcmp is expensive here,
+        // particularly when most of the registers match on every lap.
+        if cycles < c.budget && (0..PC as usize).all(|i| self.regs[i] == c.r[i]) {
             let laps = (c.budget - 1) / cycles;
             c.budget -= laps * cycles;
             c.count += laps as u64 * (c.count - self.count);
@@ -1836,6 +1853,35 @@ fn low_ram_timing_distinguishes_line_fills_and_uncached_access() {
     assert_eq!(t.read(0x200010, 2, 1), 56);
     assert_eq!(t.read(0x200010, 2, 1), 0);
 }
+#[test]
+fn masked_poll_keeps_the_terminal_iteration_and_device_reads() {
+    let mut ram = vec![0; TOTAL];
+    ram[IO + 17] = 0x80;
+    ram[HIGH + 1] = 0x81;
+    for (cpu, addr, stable) in [
+        (0, 0xfffffe11, false),
+        (1, 0xfffffe11, true),
+        (1, 0xfffffe12, false),
+        (1, 0x00200000, false),
+        (1, 0x06000001, false),
+        (1, 0x26000000, true),
+        (1, 0x46000000, false),
+    ] {
+        for budget in 1..=106 {
+            let mut c = Cpu {
+                budget,
+                ..Default::default()
+            };
+            c.r[7] = addr;
+            c.fold(Spin::MaskedPoll { addr: 7, mask: 128 }, 4, &ram, cpu);
+            let skipped = if stable { (budget - 1) / 5 } else { 0 };
+            assert_eq!(c.budget, budget - 5 * skipped);
+            assert_eq!(c.count, 4 * skipped as u64);
+            assert_eq!(c.r[7], addr);
+        }
+    }
+}
+
 #[test]
 fn spin_slices_match_single_steps() {
     for credit in 1..=106 {

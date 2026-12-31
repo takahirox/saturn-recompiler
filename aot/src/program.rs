@@ -33,6 +33,10 @@ pub enum Spin {
     None,
     Count(u8),
     Poll(u8),
+    MaskedPoll {
+        addr: u8,
+        mask: u8,
+    },
     TestAdd {
         addr: u8,
         mask: u8,
@@ -46,6 +50,16 @@ impl Spin {
         match words {
             [.., op, 0x8bfd] if op & 0xf0ff == 0x4010 => Self::Count((op >> 8 & 15) as u8),
             [.., op, 0x4011, 0x89fc] if op >> 8 == 0xc4 => Self::Poll(*op as u8),
+            // MOV.B @Ra,R0 / AND #mask,R0 / TST R0,R0 / BT loop.
+            // Loading through R0 would change the next iteration's address.
+            [.., load, and, 0x2008, 0x89fb]
+                if load & 0xff0f == 0x6000 && load & 0xf0 != 0 && and >> 8 == 0xc9 =>
+            {
+                Self::MaskedPoll {
+                    addr: (load >> 4 & 15) as u8,
+                    mask: *and as u8,
+                }
+            }
             // MOV.B @Ra,Rv / TST Rm,Rv / BT/S loop / ADD #k,Rc.
             // The delay slot can advance a free-running counter only if
             // neither the address nor the loop condition depends on it.
@@ -834,6 +848,24 @@ fn short_comparisons_cover_the_entire_suffix() {
         }
     }
 }
+#[test]
+fn masked_poll_requires_an_invariant_pointer_and_exact_back_edge() {
+    let op = [0x6030, 0xc940, 0x2008, 0x89fb];
+    assert_eq!(Spin::detect(&op), Spin::MaskedPoll { addr: 3, mask: 64 });
+    for (i, bad) in [
+        (0, 0x6000),
+        (0, 0x6034),
+        (0, 0x6130),
+        (1, 0xca40),
+        (2, 0x2018),
+        (3, 0x89fc),
+    ] {
+        let mut other = op;
+        other[i] = bad;
+        assert_eq!(Spin::detect(&other), Spin::None);
+    }
+}
+
 #[test]
 fn independent_delay_slot_counter() {
     let op = [0x6340, 0x2358, 0x8dfc, 0x76ff];
