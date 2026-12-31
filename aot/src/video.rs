@@ -46,6 +46,7 @@ fn shade_dot(base: usize, edges: [Point; 3], x: Point) -> usize {
     }
     result
 }
+#[cfg(test)]
 fn gouraud(base: usize, shade: [usize; 4], x: Point, y: Point) -> usize {
     shade_dot(base, shade_edges(shade, y), x)
 }
@@ -755,13 +756,21 @@ impl View<'_> {
                         let end = mode & 128 == 0 && kind < 4;
                         let mut scanned = [0u16; 256];
                         let mut ends = [0u8; 256];
+                        let shaded = !eight && mode & 0x8004 == 4;
+                        let span = |y| {
+                            if shaded {
+                                shade_edges(shade, y)
+                            } else {
+                                [(0, 0); 3]
+                            }
+                        };
                         let mut plot = |out: &mut [u16],
                                         i: i32,
                                         j: i32,
                                         mut tx: usize,
                                         mut ty: usize,
                                         horizontal: Point,
-                                        vertical: Point| {
+                                        edges: [Point; 3]| {
                             if i < 0 || j < 0 || i > sys.0 || j > sys.1 {
                                 return;
                             }
@@ -866,7 +875,7 @@ impl View<'_> {
                                 v = 0x8000 | ((*dst as usize & 0x7bde) >> 1);
                             } else {
                                 if mode & 4 != 0 {
-                                    v = gouraud(v, shade, horizontal, vertical)
+                                    v = shade_dot(v, edges, horizontal)
                                 }
                                 let half = |n: usize| (n & 0x7bde) >> 1;
                                 v = match mode & 3 {
@@ -895,7 +904,7 @@ impl View<'_> {
                                         2 => ((n - i, n), (n, n)),
                                         _ => ((0, n), (n - i, n)),
                                     };
-                                    plot(out, x, y, 0, 0, u, v)
+                                    plot(out, x, y, 0, 0, u, span(v))
                                 }
                             }
                         } else if kind == 4 || tw * th > 0 {
@@ -904,12 +913,12 @@ impl View<'_> {
                                 // textured lines. This also covers skewed and degenerate quads.
                                 let [a, b, c, d] = points;
                                 let format = mode >> 3 & 7;
-                                let indexed = eight
-                                    && kind == 2
-                                    && (2..=4).contains(&format)
-                                    && mode & 0x500 == 0;
-                                let direct =
-                                    !eight && kind == 2 && format == 5 && mode & 0x8503 == 0;
+                                // The replacement modes have no destination read. A bridge
+                                // and its main dot can share one lookup and one correction.
+                                let replace = mode & 0x500 == 0 && (eight || mode & 0x8003 == 0);
+                                let flat = kind == 4;
+                                let packed = format <= 1;
+                                let indexed = (2..=4).contains(&format);
                                 let n = distance(a, d).max(distance(b, c));
                                 for j in 0..=n {
                                     let p = lerp(a, d, j, n);
@@ -927,68 +936,95 @@ impl View<'_> {
                                     if p.1.max(q.1) < 0 || p.1.min(q.1) > sys.1 {
                                         continue;
                                     }
-                                    // Plain indexed and RGB replacement can share a
-                                    // sampled dot between the line and its bridge.
-                                    // Preserve the full end-code path when a marker
-                                    // could terminate this source row.
+                                    let edges = span((j, n));
                                     let row = if cmd & 32 == 0 || th == 0 {
                                         ty
                                     } else {
                                         th - 1 - ty
                                     } * tw;
                                     let free = !end || hss && m + 1 < tw as i32;
-                                    if (direct || indexed)
+                                    // With reduction, end markers can occur in skipped
+                                    // columns. Keep those spans on the counted path.
+                                    if replace
                                         && (free
                                             || (m + 1 >= tw as i32
                                                 && (0..tw).all(|col| {
-                                                    if indexed {
-                                                        self.0[(src + row + col) & 0x7ffff] != 255
+                                                    let t = row + col;
+                                                    if packed {
+                                                        self.0[(src + t / 2) & 0x7ffff]
+                                                            >> (4 - (t & 1) * 4)
+                                                            & 15
+                                                            != 15
+                                                    } else if indexed {
+                                                        self.0[(src + t) & 0x7ffff] != 255
                                                     } else {
-                                                        self.word((src + 2 * (row + col)) & 0x7fffe)
-                                                            != 0x7fff
+                                                        self.word((src + 2 * t) & 0x7fffe) != 0x7fff
                                                     }
                                                 })))
                                     {
                                         let mask = (1usize << (4 + format)) - 1;
                                         let flip = cmd & 16 != 0;
-                                        let shaded = direct && mode & 4 != 0;
-                                        let edges = if shaded {
-                                            shade_edges(shade, (j, n))
-                                        } else {
-                                            [(0, 0); 3]
-                                        };
                                         let mut prev = p;
                                         for (i, (x, y)) in line(p, q, m) {
-                                            let u = sample_column(
-                                                i as usize,
-                                                m as usize + 1,
-                                                tw,
-                                                flip,
-                                                hss,
-                                                odd,
-                                            );
-                                            let texel = row + if flip { tw - 1 - u } else { u };
-                                            let value = if indexed {
-                                                let b = self.0[(src + texel) & 0x7ffff] as usize;
-                                                let key = b & mask;
-                                                if end && b == 255 || key == 0 && mode & 64 == 0 {
-                                                    None
-                                                } else {
-                                                    Some((key | (color & !mask)) as u8 as u16)
-                                                }
+                                            let sample = if flat {
+                                                Some(color)
                                             } else {
-                                                let b = self.word((src + 2 * texel) & 0x7fffe);
-                                                if end && b == 0x7fff
-                                                    || b & 0x8000 == 0 && mode & 64 == 0
-                                                {
-                                                    None
-                                                } else if shaded {
-                                                    Some(shade_dot(b, edges, (i, m)) as u16)
+                                                let u = sample_column(
+                                                    i as usize,
+                                                    m as usize + 1,
+                                                    tw,
+                                                    flip,
+                                                    hss,
+                                                    odd,
+                                                );
+                                                let texel = row + if flip { tw - 1 - u } else { u };
+                                                if packed {
+                                                    let byte = self.0[(src + texel / 2) & 0x7ffff]
+                                                        as usize;
+                                                    let key = byte >> (4 - (texel & 1) * 4) & 15;
+                                                    if end && key == 15
+                                                        || key == 0 && mode & 64 == 0
+                                                    {
+                                                        None
+                                                    } else if format == 0 {
+                                                        Some((color & !15) | key)
+                                                    } else {
+                                                        Some(
+                                                            self.word(
+                                                                (color * 8 + key * 2) & 0x7fffe,
+                                                            ),
+                                                        )
+                                                    }
+                                                } else if indexed {
+                                                    let b =
+                                                        self.0[(src + texel) & 0x7ffff] as usize;
+                                                    let key = b & mask;
+                                                    if end && b == 255 || key == 0 && mode & 64 == 0
+                                                    {
+                                                        None
+                                                    } else {
+                                                        Some(key | (color & !mask))
+                                                    }
                                                 } else {
-                                                    Some(b as u16)
+                                                    let b = self.word((src + 2 * texel) & 0x7fffe);
+                                                    if end && b == 0x7fff
+                                                        || b & 0x8000 == 0 && mode & 64 == 0
+                                                    {
+                                                        None
+                                                    } else {
+                                                        Some(b)
+                                                    }
                                                 }
                                             };
-                                            if let Some(dot) = value {
+                                            if let Some(value) = sample {
+                                                let dot = if eight {
+                                                    value & 255
+                                                } else if shaded {
+                                                    shade_dot(value, edges, (i, m))
+                                                } else {
+                                                    value
+                                                }
+                                                    as u16;
                                                 let mut write = |x: i32, y: i32| {
                                                     if (0..=sys.0).contains(&x)
                                                         && (0..=sys.1).contains(&y)
@@ -1031,9 +1067,9 @@ impl View<'_> {
                                             } else {
                                                 (x, prev.1)
                                             };
-                                            plot(out, u, v, tx, ty, (i, m), (j, n));
+                                            plot(out, u, v, tx, ty, (i, m), edges);
                                         }
-                                        plot(out, x, y, tx, ty, (i, m), (j, n));
+                                        plot(out, x, y, tx, ty, (i, m), edges);
                                         prev = (x, y);
                                     }
                                 }
@@ -1122,6 +1158,7 @@ impl View<'_> {
                                             th,
                                             cmd & 32 != 0,
                                         );
+                                        let edges = span((j - y, dh - 1));
                                         for i in left..right {
                                             limit -= 1;
                                             if limit < 0 {
@@ -1141,7 +1178,7 @@ impl View<'_> {
                                                 ),
                                                 ty,
                                                 (i - x, dw - 1),
-                                                (j - y, dh - 1),
+                                                edges,
                                             )
                                         }
                                     }
@@ -1540,12 +1577,18 @@ impl View<'_> {
         let low_y = h >= 448 && self.reg(0x202) & 8 == 0;
         let sx = w >> usize::from(low_x);
         let sy = h >> usize::from(low_y);
-        self.sprites(&mut sprite[..sx * sy], sx, sy);
+        // Only the front bank is sampled between manual swaps. The next
+        // swap rasterizes its own command list, so intermediate back-bank
+        // images are never consumed. VDP2 still runs for every field.
+        let held = fields.held(self, w, h);
+        if !held {
+            self.sprites(&mut sprite[..sx * sy], sx, sy);
+        }
         // Automatic, non-woven fields do not consume display-size
         // history. Let the fragment shader expand the native VDP1 raster.
         let compact =
             gpu && self.reg(0x202) & 2 == 0 && (h < 448 || low_y || self.reg(0x3f8) & 1 != 0);
-        if !compact && (low_x || low_y) {
+        if !held && !compact && (low_x || low_y) {
             for j in (0..h).rev() {
                 for i in (0..w).rev() {
                     sprite[j * w + i] =
@@ -1776,21 +1819,35 @@ struct Fields {
     banks: [Vec<u16>; 2],
     geometry: (usize, usize, usize),
     last: Option<(usize, u32)>,
-    shown: usize,
+
     manual_epoch: u32,
 }
 impl Fields {
+    fn geometry(v: &View<'_>, w: usize, h: usize) -> (usize, usize, usize) {
+        (w, h, (v.reg(0x202) & 10) | (v.reg(0x200) & 1) << 4)
+    }
+    fn epoch(v: &View<'_>) -> u32 {
+        ((v.reg(0x3f4) << 16) | v.reg(0x3f6)) as u32
+    }
+    fn held(&self, v: &View<'_>, w: usize, h: usize) -> bool {
+        let ctrl = v.reg(0x202);
+        ctrl & 2 != 0
+            && !(h >= 448 && ctrl & 8 != 0)
+            && self.last.is_some()
+            && self.geometry == Self::geometry(v, w, h)
+            && self.manual_epoch == Self::epoch(v)
+    }
     fn update(&mut self, v: &View<'_>, buf: &mut [u16], w: usize, h: usize) {
         let ctrl = v.reg(0x202);
         let interlace = h >= 448 && ctrl & 8 != 0;
         let manual = ctrl & 2 != 0;
-        let geometry = (w, h, (ctrl & 10) | (v.reg(0x200) & 1) << 4);
+        let geometry = Self::geometry(v, w, h);
         let serial = ((v.reg(0x3f0) << 16) | v.reg(0x3f2)) as u32;
-        let epoch = ((v.reg(0x3f4) << 16) | v.reg(0x3f6)) as u32;
+
         if self.geometry != geometry {
             self.geometry = geometry;
             self.last = None;
-            self.shown = 0;
+
             for bank in &mut self.banks {
                 bank.clear()
             }
@@ -1820,15 +1877,16 @@ impl Fields {
             }
             self.last = Some((parity, serial));
         } else if manual {
-            let new = 1 - self.shown;
-            self.banks[new].resize(w * h, 0);
-            self.banks[new].copy_from_slice(&buf[..w * h]);
+            let epoch = Self::epoch(v);
+            let front = &mut self.banks[0];
             if self.last.is_none() || epoch != self.manual_epoch {
-                self.shown = new;
+                front.resize(w * h, 0);
+                front.copy_from_slice(&buf[..w * h]);
                 self.manual_epoch = epoch;
+            } else {
+                buf[..w * h].copy_from_slice(front);
             }
-            buf[..w * h].copy_from_slice(&self.banks[self.shown]);
-            self.last = Some((self.shown, serial));
+            self.last = Some((0, serial));
         }
     }
 }
@@ -1983,9 +2041,12 @@ mod accuracy {
             wr(&mut d, 1152 + 2 * i, color);
         }
         for flip in [0, 16, 32, 48] {
-            wr(&mut d, 0, 2 | flip);
-            for fmt in 2u16..=5 {
-                wr(&mut d, V + 0x200, u16::from(fmt != 5));
+            for (kind, fmt, eight) in (0u16..=7)
+                .flat_map(|fmt| [(2, fmt, 0), (2, fmt, 1)])
+                .chain([(4, 0, 0), (4, 0, 1)])
+            {
+                wr(&mut d, 0, kind | flip);
+                wr(&mut d, V + 0x200, eight);
                 for flags in [0x1000u16, 0x1040, 0x1080, 0x80, 0xc0, 0x1004, 0xc4, 4, 0] {
                     for (i, points) in [
                         [-2, 9, 6, -2, 29, 8, 1, 6],
@@ -2379,10 +2440,16 @@ fn fields_preserve_opposite_parity_only_when_adjacent() {
     data[V + 0x203] = 2;
     let mut small = vec![5; 4];
     fields.update(&View(&data), &mut small, 2, 2);
+    assert!(fields.held(&View(&data), 2, 2));
+    assert!(!fields.held(&View(&data), 4, 1));
+    data[V + 0x201] = 1;
+    assert!(!fields.held(&View(&data), 2, 2));
+    data[V + 0x201] = 0;
     small.fill(6);
     fields.update(&View(&data), &mut small, 2, 2);
     assert_eq!(small, [5; 4]);
     data[V + 0x3f7] = 1;
+    assert!(!fields.held(&View(&data), 2, 2));
     small.fill(7);
     fields.update(&View(&data), &mut small, 2, 2);
     assert_eq!(small, [7; 4]);
