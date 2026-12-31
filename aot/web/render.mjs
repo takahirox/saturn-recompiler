@@ -1,4 +1,4 @@
-import { renderer } from "./engine.mjs";
+import { PresentationClock, renderer } from "./engine.mjs";
 import { createGpu, checkGpu } from "./gpu.mjs";
 
 async function display(canvas, runtime, software) {
@@ -40,7 +40,10 @@ async function display(canvas, runtime, software) {
 onmessage = async ({ data: { runtime, memory, canvas, software } }) => {
   const draw = await renderer(runtime);
   const flags = new Int32Array(memory, 0, 6),
-    data = new Uint8Array(memory, 24);
+    presentation = new Float64Array(memory, 24, 1),
+    data = new Uint8Array(memory, 32);
+  const clock = new PresentationClock();
+  const timer = new Int32Array(new SharedArrayBuffer(4));
   const output = await display(canvas, runtime, software);
   postMessage("ready");
   // A posted task gives OffscreenCanvas a presentation opportunity between
@@ -51,6 +54,7 @@ onmessage = async ({ data: { runtime, memory, canvas, software } }) => {
   let pending = -1;
   function pump() {
     Atomics.wait(flags, 0, 0);
+    const deadline = presentation[0];
     const dirty = Atomics.load(flags, 4);
     const frame = draw(
       data,
@@ -69,6 +73,11 @@ onmessage = async ({ data: { runtime, memory, canvas, software } }) => {
       canvas.width = frame.w;
       canvas.height = frame.h;
     }
+    const delay = clock.delay(
+      deadline,
+      performance.timeOrigin + performance.now(),
+    );
+    if (delay > 0.25) Atomics.wait(timer, 0, 0, delay);
     output.show(frame);
     Atomics.store(flags, 2, frame.packet ? 2 : output.gpu ? 1 : 0);
     if (frame.packet) Atomics.add(flags, 3, 1);

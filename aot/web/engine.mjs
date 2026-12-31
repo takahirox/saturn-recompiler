@@ -491,6 +491,22 @@ export class AudioPacer {
   }
 }
 
+// Target the producer's clock, including its audio adjustments. A cheap
+// field following an expensive one should not be submitted in a burst.
+// The high-water mark drops by 5 ms per second. Delay only presentation,
+// never simulation or sound, and never accumulate a queue of old images.
+export class PresentationClock {
+  peak = 0;
+  previous = 0;
+  delay(due, now) {
+    const elapsed = now - due;
+    if (!due || due <= this.previous || due - this.previous > 50) this.peak = 0;
+    this.previous = due;
+    this.peak = Math.min(25, Math.max(0, elapsed, this.peak - 1 / 12));
+    return due ? Math.min(15, Math.max(0, this.peak - elapsed)) : 0;
+  }
+}
+
 // Single producer (CPU worker) and single consumer (audio rendering thread).
 // Counters are stereo frame offsets modulo 2^32. Publish the write cursor
 // after the data and the read cursor after all interpolation reads.

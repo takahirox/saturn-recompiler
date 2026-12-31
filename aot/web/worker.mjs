@@ -175,9 +175,10 @@ onmessage = async ({ data }) => {
         },
       );
     }
-    const memory = new SharedArrayBuffer(24 + engine.st(12));
+    const memory = new SharedArrayBuffer(32 + engine.st(12));
     const flags = new Int32Array(memory, 0, 6),
-      video = new Uint8Array(memory, 24);
+      presentation = new Float64Array(memory, 24, 1),
+      video = new Uint8Array(memory, 32);
     const worker = new Worker("./render.mjs", { type: "module" });
     await new Promise((ok, fail) => {
       worker.onerror = (e) => fail(Error(e.message));
@@ -259,6 +260,9 @@ onmessage = async ({ data }) => {
           Atomics.store(flags, 4, engine.publishVideo(video, flags));
           // Private display metadata, outside the guest's MMIO ranges.
           video[0x1813f9] = Number(progressive);
+          // Publish the deadline with the snapshot. Workers have different
+          // time origins, so a relative performance.now() is insufficient.
+          presentation[0] = single ? 0 : performance.timeOrigin + deadline;
           Atomics.store(flags, 0, 1);
           Atomics.notify(flags, 0);
         }

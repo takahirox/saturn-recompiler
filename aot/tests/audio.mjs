@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { AudioPacer, Pad, PcmQueue, forEachPageRun } from "../web/engine.mjs";
+import {
+  AudioPacer,
+  Pad,
+  PcmQueue,
+  PresentationClock,
+  forEachPageRun,
+} from "../web/engine.mjs";
 import { Meter } from "./signal.mjs";
 const pad = new Pad();
 pad.update(0x800);
@@ -116,3 +122,20 @@ assert.equal(clock.adjust(12, 16384), 3);
 assert.equal(clock.adjust(45, null), 0);
 assert.equal(clock.adjust(10, 4410), 0);
 console.log("PASS bounded audio headroom and recovery");
+
+const display = new PresentationClock();
+let previous;
+for (let i = 0; i < 180; ++i) {
+  const due = 5000 + (1000 / 60) * i;
+  const ready = due + (i % 2 ? 4 : 16);
+  const delay = display.delay(due, ready);
+  assert(delay >= 0 && delay <= 15);
+  if (previous) assert(Math.abs(ready + delay - previous - 1000 / 60) < 0.1);
+  previous = ready + delay;
+}
+assert.equal(display.delay(8000, 8100), 0);
+assert.equal(display.delay(8017, 8020), 15);
+assert.equal(display.delay(8200, 8202), 0);
+assert.equal(display.delay(0, 8220), 0);
+assert.equal(display.delay(8230, 8232), 0);
+console.log("PASS bounded presentation delay, late fields and pause reset");
