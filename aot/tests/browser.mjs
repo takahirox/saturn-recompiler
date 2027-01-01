@@ -311,8 +311,8 @@ try {
     if (!twice) await page.setInputFiles("#disc", "build/aot/colors.iso");
     if (twice) {
       await page.click("#more");
-      assert.equal(await page.isChecked("#parallel-audio"), false);
-      await page.check("#parallel-audio");
+      assert.equal(await page.isChecked("#parallel-audio"), true);
+      await page.uncheck("#parallel-audio");
       await page.click("#settings form button");
       if (!(await page.isVisible("#restart"))) await page.click("#more");
     }
@@ -346,7 +346,7 @@ try {
     assert.equal(check.cache.includes("Reused cached Wasm"), twice);
     assert.equal(
       (await page.textContent("#execution-rate")).includes("Parallel audio"),
-      twice,
+      !twice,
     );
     assert.deepEqual(
       check.data,
@@ -355,6 +355,8 @@ try {
     await page.click("#pause");
   }
   await page.goto(base + "/index.html");
+  assert.equal(await page.isChecked("#parallel-audio"), false);
+  console.log("PASS parallel audio default, reset and stored opt-out");
   await page.setInputFiles("#disc", "build/fixtures/rewrite.iso");
   await page.click("#launch");
   await page.waitForFunction(() =>

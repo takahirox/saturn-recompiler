@@ -151,9 +151,8 @@ try {
     document.querySelector("#stats").textContent.includes("Field"),
   );
   console.log("PASS play / sound / fullscreen / replay / step / reset");
-  await page.click("#more");
-  await page.check("#parallel-audio");
-  await page.click("#settings form button");
+  assert.equal(await page.isChecked("#parallel-audio"), true);
+  assert.match(await page.textContent("#execution-rate"), /Parallel audio/);
   await ctx.setOffline(true);
   const notices = await page.evaluate(async () => {
     const link = document.querySelector('#manual a[href="./THIRD-PARTY.txt"]');

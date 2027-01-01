@@ -27,7 +27,7 @@ Check the version in **More**. Use **Help → Check for updates** while online, 
 
 ## Check playback
 
-To try a separate sound processor worker, open **More → Playback**, enable **Parallel audio on next start** and choose **Reset**. This experimental option is off by default. It can reduce CPU time on multicore devices. Frequent communication with the sound chip can also slow playback. Compare the same scene with both settings. Reset restarts the game.
+The Web player runs sound processing in a separate worker by default and remembers your choice. This can reduce CPU time on multicore devices. If playback stutters, open **More → Playback**, turn off **Parallel audio on next start** and choose **Reset** to restart the game.
 
 Open **More** during play to see the renderer, GPU composition share, frame submissions, CPU worker times and audio underruns. The CPU times show average and peak execution per field over the latest measurement interval. A 60 Hz field takes 16.7 ms. **Frame gap P95** shows the interval within which 95% of recent frames were submitted. The adjacent count shows how many of the last 120 intervals exceeded 25 ms. The browser and display can introduce additional delay. The audio queue can temporarily add up to 50 ms of headroom after a burst of slow fields. Auto uses WebGPU when available and checks it against the software renderer. To compare rendering paths, choose **Software** under **Renderer on next start** and press **Reset**. Reset restarts playback.
 
