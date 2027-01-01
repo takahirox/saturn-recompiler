@@ -147,7 +147,7 @@ fn compile(mut file: File, rom: &[u8], dir: &Path, inspect: bool) -> Result<bool
         });
         let name: String = key.iter().map(|b| format!("{b:02x}")).collect();
         let id = format!(
-            "arm-v2-{}-{inspect}-{pass}-{count}-{name}",
+            "arm-v3-{}-{inspect}-{pass}-{count}-{name}",
             env!("CARGO_PKG_VERSION")
         );
         let path = cache.join(format!("{id}.aot"));

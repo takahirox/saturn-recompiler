@@ -2,7 +2,10 @@
 //! Input is the internal module, never executable bytes from a media file.
 //! x19 is the base of one bounded register file. Offsets are 32-bit values.
 //! x0..x11 hold the expression stack, x21..x26 the first six locals.
-use crate::Machine;
+use crate::{
+    emit::{NATIVE_FIRST, NATIVE_GUARD},
+    Machine,
+};
 use std::{arch::naked_asm, ptr};
 use wasmparser::{BinaryReader, FunctionBody, Operator::*};
 
@@ -113,10 +116,39 @@ extern "C" fn cc(sr: u32, a: u32, b: u32, r: u32, i: u32) -> u32 {
 extern "C" fn bad(pc: u32, m: &mut Machine) -> u32 {
     crate::bad68_on(m, pc)
 }
+// The sound emitter links only fixed destinations within the active
+// driver. Require all live instruction bytes, including extension words,
+// to match before charging the next instruction. A miss returns to link,
+// which also handles patchable operands and replacement NOP pairs.
+fn sound_guard(m: &mut Machine, pc: u32, expected: &[u8]) -> u32 {
+    let cpu = &mut m.cpus[2];
+    let at = crate::SOUND + pc as usize;
+    if cpu.budget <= 0 || cpu.asleep || m.error != 0 || m.ram[at..at + expected.len()] != *expected
+    {
+        return 0;
+    }
+    cpu.budget -= 10;
+    cpu.count += 1;
+    cpu.r[crate::emit::PC as usize] = pc;
+    1
+}
+extern "C" fn guard2(_: u32, pc: u32, word: u32, m: &mut Machine) -> u32 {
+    sound_guard(m, pc, &(word as u16).to_le_bytes())
+}
+extern "C" fn guard4(_: u32, pc: u32, word: u32, m: &mut Machine) -> u32 {
+    sound_guard(m, pc, &word.to_le_bytes())
+}
+extern "C" fn guard6(_: u32, pc: u32, word: u32, tail: u32, m: &mut Machine) -> u32 {
+    let mut bytes = [0; 6];
+    bytes[..4].copy_from_slice(&word.to_le_bytes());
+    bytes[4..].copy_from_slice(&(tail as u16).to_le_bytes());
+    sound_guard(m, pc, &bytes)
+}
+
 // The last argument to a stateful import is the current machine.
 // The stack offset in orbit_slice is part of the native cache ABI.
 const MACHINE_SLOT: u32 = 344 / 8;
-const IMPORTS: [*const (); 10] = [
+const IMPORTS: [*const (); 13] = [
     read as *const (),
     write as _,
     link as _,
@@ -127,6 +159,9 @@ const IMPORTS: [*const (); 10] = [
     mwrite as _,
     cc as _,
     bad as _,
+    guard2 as _,
+    guard4 as _,
+    guard6 as _,
 ];
 impl Code {
     // The cache stores byte offsets followed by position-independent code.
@@ -134,6 +169,7 @@ impl Code {
     pub fn compile(program: &crate::program::Program) -> Result<Vec<u8>> {
         let mut raw = Vec::new();
         let mut words = Vec::new();
+        let mut tails = Vec::new();
         crate::emit::native_blocks(program, |function, cells, fx| {
             if words.len() >= LIMIT / 4 {
                 return Err("Native module too large");
@@ -142,11 +178,25 @@ impl Code {
             let data = function.into_raw_body();
             lower(
                 &mut words,
+                &mut tails,
                 FunctionBody::new(BinaryReader::new(&data, 0)),
                 cells,
                 fx,
             )
         })?;
+        // B has a signed 26-bit word displacement. Both ends of every
+        // edge must be inside the same bounded image, including forward edges.
+        if words.len() > LIMIT / 4 {
+            return Err("Native module too large");
+        }
+        for (at, id) in tails {
+            if !(program.count()..program.count() + program.audio_bytes / 2).contains(&id) {
+                return Err(INVALID);
+            }
+            let bytes = raw.get(id * 4..id * 4 + 4).ok_or(INVALID)?;
+            let to = u32::from_le_bytes(bytes.try_into().unwrap()) as usize / 4;
+            patch(&mut words, at, to)?;
+        }
         raw.extend_from_slice(unsafe {
             std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4)
         });
@@ -257,7 +307,13 @@ fn patch(out: &mut [u32], i: usize, target: usize) -> Result<()> {
     }
     Ok(())
 }
-fn lower(out: &mut Vec<u32>, body: FunctionBody<'_>, cells: u32, fx: bool) -> Result<()> {
+fn lower(
+    out: &mut Vec<u32>,
+    tails: &mut Vec<(usize, usize)>,
+    body: FunctionBody<'_>,
+    cells: u32,
+    fx: bool,
+) -> Result<()> {
     let mut labels: Vec<Label> = vec![];
     let mut sp = 0u32;
     let mut bases = 0u32;
@@ -348,12 +404,32 @@ fn lower(out: &mut Vec<u32>, body: FunctionBody<'_>, cells: u32, fx: bool) -> Re
                     sp -= 2
                 }
             }
+            Call { function_index: i } if i >= NATIVE_FIRST => {
+                // The successful guard already set PC. Reuse the register
+                // file and original return address without growing the stack.
+                if sp != 1
+                    || bases & 1 == 0
+                    || !matches!(reader.read().map_err(|_| INVALID)?, Return)
+                {
+                    return Err(INVALID);
+                }
+                sp = 0;
+                tails.push((out.len(), (i - NATIVE_FIRST) as usize));
+                out.push(0x14000000);
+            }
             Call { function_index: i } => {
                 // Replace Wasm linear-memory helpers with the normal bus
                 // callbacks. Their final parameter becomes the access width.
                 let i = if let Some(j) = i.checked_sub(crate::emit::HIGH_READ).filter(|j| *j < 12) {
+                    if bases & (1 << a) != 0 && out.last() == Some(&mov(a, 31)) {
+                        out.pop();
+                    }
                     constant(out, a, 1 << (j % 3), false);
                     [0, 1, 6, 7][(j / 3) as usize]
+                } else if i >= NATIVE_GUARD {
+                    10 + (i - NATIVE_GUARD)
+                } else if i >= 10 {
+                    return Err(INVALID);
                 } else {
                     i
                 };
@@ -368,6 +444,9 @@ fn lower(out: &mut Vec<u32>, body: FunctionBody<'_>, cells: u32, fx: bool) -> Re
                     (3, false),
                     (5, true),
                     (1, true),
+                    (3, true),
+                    (3, true),
+                    (4, true),
                 ]
                 .get(i as usize)
                 .ok_or(INVALID)?;
@@ -433,7 +512,12 @@ fn lower(out: &mut Vec<u32>, body: FunctionBody<'_>, cells: u32, fx: bool) -> Re
             }
             BrTable { targets } => {
                 sp -= 1;
-                // Entry zero falls through. Only known suffixes are reachable.
+                // Most entries start at instruction zero. Skip comparisons
+                // for all other suffixes on a full-block transfer.
+                if targets.len() > 2 {
+                    labels.last_mut().ok_or(INVALID)?.jumps.push(out.len());
+                    out.push(0x34000000 | sp);
+                }
                 for (i, d) in targets.targets().enumerate().skip(1) {
                     let d = d.map_err(|_| INVALID)?;
                     out.push(0x7100001f | (i as u32) << 10 | sp << 5);
@@ -545,4 +629,33 @@ fn lower(out: &mut Vec<u32>, body: FunctionBody<'_>, cells: u32, fx: bool) -> Re
         }
     }
     Ok(())
+}
+
+#[test]
+fn sound_branches_validate_live_bytes_and_stop_on_cycle_debt() {
+    // MOVEQ #1,D0 / ADDQ.L #1,D0 / BRA.S back to ADDQ
+    // A second driver exercises table offsets and both branch directions.
+    let mut m = Machine::sound_unit(0);
+    m.p.add_driver(vec![0x60, 0xfe]);
+    let image = [0x70, 0x01, 0x52, 0x80, 0x60, 0xfc];
+    m.p.add_driver(image.to_vec());
+    let raw = Code::compile(&m.p).unwrap();
+    let code = unsafe { Code::load(&raw, m.p.audio_bytes / 2 + 2).unwrap() };
+    m.driver = 1;
+    m.active = 2;
+    m.sound = true;
+    m.ram[crate::SOUND..crate::SOUND + image.len()].copy_from_slice(&image);
+    m.cpus[2].budget = 35;
+    unsafe { code.run(&mut m, false) };
+    let cpu = &m.cpus[2];
+    assert_eq!((cpu.r[0], cpu.pc(), cpu.budget, cpu.count), (3, 4, -5, 4));
+    // Patch the target. Only the initial instruction may be charged.
+    m.ram[crate::SOUND + 3] ^= 1;
+    m.cpus[2].r[crate::emit::PC as usize] = 0;
+    m.cpus[2].budget = 40;
+    unsafe { code.run(&mut m, false) };
+    let cpu = &m.cpus[2];
+    assert_eq!((cpu.r[0], cpu.pc(), cpu.budget, cpu.count), (1, 2, 30, 5));
+    assert!(!m.sound);
+    assert_eq!(m.fault68, 1);
 }

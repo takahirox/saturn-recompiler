@@ -713,6 +713,13 @@ fn static_successors_include_delay_slots_and_signed_offsets() {
 
 // Share the instruction selection with Web. Native blocks go straight to
 // the ARM backend, without a module, linear memory or Wasm runtime.
+// Native IR reserves three sound guards before the dispatch entries.
+// Direct calls are lowered to tail branches.
+#[cfg(all(target_arch = "aarch64", unix))]
+pub(crate) const NATIVE_GUARD: u32 = RUN;
+#[cfg(all(target_arch = "aarch64", unix))]
+pub(crate) const NATIVE_FIRST: u32 = NATIVE_GUARD + 3;
+
 #[cfg(all(target_arch = "aarch64", unix))]
 pub(crate) fn native_blocks(
     p: &crate::program::Program,
@@ -723,8 +730,9 @@ pub(crate) fn native_blocks(
         push(body(&mut scratch, w, *n, [0; 2], 0), 24, false)?;
     }
     for d in &p.drivers {
+        let first = NATIVE_FIRST + (p.count() + d.base) as u32;
         for pc in (0..d.image.len() / 2).map(|i| i * 2) {
-            push(sound_code::body(d, pc, 0, 0), 24, false)?;
+            push(sound_code::body(d, pc, first, NATIVE_GUARD), 24, false)?;
         }
     }
     let mut pair = Function::new([]);
