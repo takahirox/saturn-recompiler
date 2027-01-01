@@ -28,7 +28,8 @@ pub struct Program {
     pub key: [u8; 32],
 }
 // Only the indicated suffix of an already verified block can be folded.
-// Keep its last iteration in generated code to produce PC and T normally.
+// Record every output register needed to finish a full turn without
+// executing its final iteration. The address and mask must be invariant.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Spin {
     None,
@@ -39,6 +40,7 @@ pub enum Spin {
         mask: u8,
     },
     TestAdd {
+        value: u8,
         addr: u8,
         mask: u8,
         counter: u8,
@@ -79,6 +81,7 @@ impl Spin {
                     Self::None
                 } else {
                     Self::TestAdd {
+                        value,
                         addr,
                         mask,
                         counter,
@@ -921,6 +924,7 @@ fn independent_delay_slot_counter() {
     assert_eq!(
         Spin::detect(&op),
         Spin::TestAdd {
+            value: 3,
             addr: 4,
             mask: 5,
             counter: 6,

@@ -34,42 +34,75 @@ pub struct Cpu {
 }
 impl Cpu {
     fn fold(&mut self, kind: Spin, len: u32, ram: &[u8], cpu: usize) {
-        // link() is called only with positive credit. Round up as usual
-        // and carry the final overrun to the next scheduling slice.
-        let mut extra = (self.budget as u32 - 1) / (len + 1);
+        self.reduce_wait::<false>(kind, len, ram, cpu, &mut 0);
+    }
+
+    // WHOLE consumes the entire slice only when the final branch also
+    // loops. A failed attempt leaves the CPU untouched. The prefix path
+    // keeps the last iteration in generated code, including low RAM bus
+    // timing. Always sample the wait condition again after a handoff.
+    #[inline]
+    fn reduce_wait<const WHOLE: bool>(
+        &mut self,
+        kind: Spin,
+        len: u32,
+        ram: &[u8],
+        cpu: usize,
+        last_read: &mut u32,
+    ) -> bool {
+        debug_assert!(self.budget > 0);
+        let mut laps = (self.budget as u32 - 1) / (len + 1) + u32::from(WHOLE);
+        let mut flag = None;
+        let mut icf = false;
+        let mut sample = |addr: u32, allow_low: bool| {
+            if addr == 0xfffffe11 {
+                icf = true;
+                Some(get(ram, IO + cpu * 512 + 17, 1))
+            } else {
+                work_ram(addr)
+                    .filter(|o| *o >= HIGH || allow_low)
+                    .map(|o| get(ram, o, 1))
+            }
+        };
         match (kind, len) {
             (Spin::Count(reg), 2) => {
                 let r = &mut self.r[reg as usize];
-                extra = extra.min(r.wrapping_sub(1));
-                *r = r.wrapping_sub(extra);
+                let available = r.wrapping_sub(1);
+                if WHOLE && available < laps {
+                    return false;
+                }
+                laps = laps.min(available);
+                *r = r.wrapping_sub(laps);
+                flag = Some(0);
             }
             (Spin::Poll(d), 3) => {
                 let addr = self.r[GBR as usize].wrapping_add(d as u32);
-                // Work RAM cannot change until we yield to the scheduler.
-                // Never coalesce a bus transaction to a device or timer.
-                if addr >= 0x40000000
-                    || !code(addr).is_some_and(|o| (LOW..END).contains(&o) && ram[o] < 128)
-                {
-                    return;
+                let Some(o) = work_ram(addr) else {
+                    return false;
+                };
+                if (WHOLE && o < HIGH) || ram[o] >= 128 {
+                    return false;
                 }
+                if WHOLE {
+                    self.r[0] = ram[o] as u32
+                }
+                flag = Some(1);
             }
             (Spin::MaskedPoll { addr, mask }, 4) => {
-                let a = self.r[addr as usize];
-                // The other CPU can set ICF only between slices. Low RAM
-                // has a separate bus timing charge and must be read normally.
-                let offset = if a == 0xfffffe11 {
-                    IO + cpu * 512 + 17
-                } else if let Some(o) = work_ram(a).filter(|&o| o >= HIGH) {
-                    o
-                } else {
-                    return;
+                let Some(x) = sample(self.r[addr as usize], false) else {
+                    return false;
                 };
-                if ram[offset] & mask != 0 {
-                    return;
+                if x & mask as u32 != 0 {
+                    return false;
                 }
+                if WHOLE {
+                    self.r[0] = 0
+                }
+                flag = Some(1);
             }
             (
                 Spin::TestAdd {
+                    value,
                     addr,
                     mask,
                     counter,
@@ -77,27 +110,34 @@ impl Cpu {
                 },
                 4,
             ) => {
-                let a = self.r[addr as usize];
-                let offset = if a == 0xfffffe11 {
-                    IO + cpu * 512 + 17
-                } else if let Some(o) = work_ram(a) {
-                    o
-                } else {
-                    return;
+                let Some(x) = sample(self.r[addr as usize], !WHOLE) else {
+                    return false;
                 };
-                if get(ram, offset, 1) & self.r[mask as usize] != 0 {
-                    return;
+                if x & self.r[mask as usize] != 0 {
+                    return false;
+                }
+                if WHOLE {
+                    self.r[value as usize] = x
                 }
                 let r = &mut self.r[counter as usize];
-                *r = r.wrapping_add(extra.wrapping_mul(delta as u32));
+                *r = r.wrapping_add(laps.wrapping_mul(delta as u32));
+                flag = Some(1);
             }
             (Spin::Idle, 2) => (),
-            _ => return,
+            _ => return false,
         }
-        self.count += u64::from(extra * len);
-        self.budget -= (extra * (len + 1)) as i32;
+        if WHOLE {
+            if icf {
+                *last_read = 0xfffffe11
+            }
+            if let Some(t) = flag {
+                self.r[SR as usize] = (self.r[SR as usize] & !1) | t
+            }
+        }
+        self.count += u64::from(laps * len);
+        self.budget -= (laps * (len + 1)) as i32;
+        true
     }
-
     pub fn pc(&self) -> u32 {
         self.r[PC as usize]
     }
@@ -1836,6 +1876,13 @@ impl Machine {
         };
         let spin = self.p.spins[(rec >> 10) as usize];
         if spin != Spin::None && !self.tracing && self.watch == 0 {
+            if cpu.reduce_wait::<true>(spin, rec & 31, &self.ram, self.active, &mut self.last_read)
+            {
+                // The branch returned to the same PC. Preserve dispatch
+                // state and the overrun for the next CPU grant.
+                cpu.r[ENTRY as usize] = (rec >> 5) & 31;
+                return -1;
+            }
             cpu.fold(spin, rec & 31, &self.ram, self.active);
         }
         cpu.r[ENTRY as usize] = (rec >> 5) & 31;
@@ -2026,6 +2073,7 @@ fn plot_pages_follow_display_ownership() {
 #[test]
 fn input_capture_poll_preserves_the_delay_slot() {
     let kind = Spin::TestAdd {
+        value: 3,
         addr: 4,
         mask: 5,
         counter: 6,
@@ -2055,4 +2103,105 @@ fn input_capture_poll_preserves_the_delay_slot() {
             }
         );
     }
+}
+
+#[test]
+fn complete_count_wait_stops_before_the_exit_lap() {
+    for budget in 1..=1700 {
+        let n = (budget as u32).div_ceil(3);
+        for initial in [0, 1, n, n + 1, u32::MAX] {
+            let mut c = Cpu {
+                budget,
+                count: 10,
+                ..Default::default()
+            };
+            c.r[SR as usize] = 0xf1;
+            c.r[5] = initial;
+            let ok = c.reduce_wait::<true>(Spin::Count(5), 2, &[], 0, &mut 0);
+            let mut reference = initial;
+            let mut credit = budget;
+            while credit > 0 {
+                reference = reference.wrapping_sub(1);
+                credit -= 3;
+                if reference == 0 {
+                    break;
+                }
+            }
+            assert_eq!(ok, reference != 0);
+            if ok {
+                assert_eq!(
+                    (c.r[5], c.budget, c.count, c.r[SR as usize]),
+                    (reference, credit, 10 + 2 * n as u64, 0xf0)
+                );
+            } else {
+                assert_eq!(
+                    (c.r[5], c.budget, c.count, c.r[SR as usize]),
+                    (initial, budget, 10, 0xf1)
+                );
+            }
+        }
+    }
+}
+#[test]
+fn full_wait_samples_each_cpu_at_the_current_boundary() {
+    let mut ram = vec![0; TOTAL];
+    let mut last;
+    let kind = Spin::TestAdd {
+        value: 3,
+        addr: 4,
+        mask: 5,
+        counter: 6,
+        delta: -1,
+    };
+    ram[IO + 17] = 0x80;
+    ram[IO + 512 + 17] = 0x81;
+    for budget in 1..=106 {
+        let mut c = Cpu {
+            budget,
+            ..Default::default()
+        };
+        c.r[3] = 77;
+        c.r[4] = 0xfffffe11;
+        c.r[5] = 1;
+        c.r[6] = 2;
+        c.r[SR as usize] = 0xf0;
+        last = 123;
+        assert!(!c.reduce_wait::<true>(kind, 4, &ram, 1, &mut last));
+        assert_eq!(
+            (last, c.r[3], c.r[6], c.budget, c.count),
+            (123, 77, 2, budget, 0)
+        );
+        assert!(!c.reduce_wait::<true>(kind, 3, &ram, 0, &mut last));
+        assert!(c.reduce_wait::<true>(kind, 4, &ram, 0, &mut last));
+        let n = (budget as u32).div_ceil(5);
+        assert_eq!(
+            (last, c.r[3], c.r[6], c.r[SR as usize]),
+            (0xfffffe11, 0xffffff80, 2u32.wrapping_sub(n), 0xf1)
+        );
+        assert_eq!((c.budget, c.count), (budget - 5 * n as i32, 4 * n as u64));
+    }
+    let mut c = Cpu {
+        budget: 106,
+        ..Default::default()
+    };
+    last = 123;
+    for a in [0x00200000, 0x20200000, 0x46000000, 0xfffffe12, 0x25f80004] {
+        c.r[4] = a;
+        assert!(!c.reduce_wait::<true>(kind, 4, &ram, 1, &mut last));
+    }
+    c.r[4] = 0x26000000;
+    c.r[0] = 0x55;
+    let masked = Spin::MaskedPoll { addr: 4, mask: 128 };
+    assert!(c.reduce_wait::<true>(masked, 4, &ram, 0, &mut last));
+    assert_eq!(
+        (last, c.r[0], c.r[SR as usize], c.count, c.budget),
+        (123, 0, 1, 88, -4)
+    );
+    ram[HIGH] = 0x80;
+    c.budget += 106;
+    assert!(!c.reduce_wait::<true>(masked, 4, &ram, 0, &mut last));
+    c.r[GBR as usize] = 0x06000000;
+    ram[HIGH + 7] = 0x7f;
+    assert!(c.reduce_wait::<true>(Spin::Poll(7), 3, &ram, 0, &mut last));
+    assert_eq!((c.r[0], c.budget, last), (0x7f, -2, 123));
 }
