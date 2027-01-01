@@ -25,6 +25,8 @@ type Result<T> = std::result::Result<T, String>;
 // SDL drains audio in device-sized chunks. A new picture can therefore
 // arrive much earlier than the 735-sample interval between guest fields.
 // Smooth that jitter without sleeping in the input or audio paths.
+const BUFFERED_FIELDS: u32 = 3;
+const PCM_BYTES: u32 = (SAMPLES * std::mem::size_of::<i16>()) as u32;
 const FIELD_TIME: Duration = Duration::from_nanos(16_666_667);
 
 #[derive(Default)]
@@ -262,7 +264,9 @@ fn player(o: Options) -> Result<()> {
     let (offer, free) = sync_channel(3);
     let (submit, video_in) = sync_channel::<(Vec<u8>, Vec<u32>, u32)>(2);
     let (output, ready) = sync_channel(2);
-    let (sound, samples) = sync_channel(1);
+    // SDL already queues several fields. Wait for the UI to accept
+    // each packet before sampling input and submitting the next picture.
+    let (sound, samples) = sync_channel(0);
     let (done, result) = channel();
     for _ in 0..3 {
         offer
@@ -397,13 +401,13 @@ fn player(o: Options) -> Result<()> {
                 playing = false
             }
             if !paused {
-                while audio.size() < 3 * 2940 {
+                while audio.size() < BUFFERED_FIELDS * PCM_BYTES {
                     let Ok(data) = samples.try_recv() else { break };
                     audio.queue_audio(&data)?;
                     queued += 1;
                     last_feed = Instant::now();
                 }
-                if !playing && (audio.size() >= 2 * 2940 || completed.is_some()) {
+                if !playing && (audio.size() >= 2 * PCM_BYTES || completed.is_some()) {
                     audio.resume();
                     playing = true
                 }
@@ -414,7 +418,12 @@ fn player(o: Options) -> Result<()> {
                 .then(|| ready.try_recv().ok())
                 .flatten()
             {
-                presentation.submitted(now);
+                // Publish the first pictures while filling the audio queue.
+                // Starting the clock on picture one can exhaust all three
+                // snapshot buffers before playback reaches steady state.
+                if total + 1 >= BUFFERED_FIELDS {
+                    presentation.submitted(now);
+                }
                 let dims = buffer.2;
                 let (w, h) = (dims >> 16, dims & 65535);
                 let rect = Rect::new(0, 0, w, h);
