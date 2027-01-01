@@ -22,6 +22,7 @@ DIAG=1 FRAMES=6 node aot/tests/probe.mjs build/aot/sum.iso |
  sh aot/cargo.sh run --quiet --locked --example locate -- ../build/aot/sum.iso |
  grep -F 'match sector 19 file index Some(0)'
 node aot/tests/cue.mjs
+node aot/tests/video.mjs
 node aot/tests/audio.mjs
 node aot/tests/parallel.mjs
 node aot/tests/replay.mjs

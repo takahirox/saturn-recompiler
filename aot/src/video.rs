@@ -15,9 +15,14 @@ fn render_pool() -> Option<rayon::ThreadPool> {
     }
     rayon::ThreadPoolBuilder::new()
         .num_threads((cpus - 1).min(3))
-        .thread_name(|i| format!("vdp2-{i}"))
+        .thread_name(|i| format!("vdp-{i}"))
         .build()
         .ok()
+}
+
+#[cfg(all(target_arch = "aarch64", unix))]
+thread_local! {
+    static POOL: Option<rayon::ThreadPool> = render_pool();
 }
 
 // VDP1 rasterization and interlaced framebuffer history finish before
@@ -40,9 +45,6 @@ fn compose_rows<T>(
     #[cfg(all(target_arch = "aarch64", unix))]
     {
         use rayon::prelude::*;
-        thread_local! {
-            static POOL: Option<rayon::ThreadPool> = render_pool();
-        }
         let done = POOL.with(|pool| {
             let Some(pool) = pool else { return false };
             const LINES: usize = 16;
@@ -138,9 +140,28 @@ fn sample_column(
         sample_axis(i, len, source, reverse)
     }
 }
+// The same sampling rule as sample_column, expressed as a linear
+// numerator over a fixed denominator. The span length and source
+// extent are bounded by VDP1 coordinates and the 6-bit width field.
+#[inline]
+fn columns(len: usize, width: usize, flip: bool, hss: bool, odd: usize) -> impl Fn(usize) -> usize {
+    let half = hss && len < width;
+    let source = width >> usize::from(half);
+    let bias = usize::from(flip);
+    let (step, initial, den) = if len <= source {
+        (source * 2, source - bias, len * 2)
+    } else if source > 0 {
+        ((source - 1) * 2, len - 2 + bias, 2 * (len - 1))
+    } else {
+        (0, 0, 1)
+    };
+    let offset = if half { odd ^ bias } else { 0 };
+    move |i| (((i * step + initial) / den) << usize::from(half)) + offset
+}
 fn distance(p: Point, q: Point) -> i32 {
     (q.0 - p.0).abs().max((q.1 - p.1).abs())
 }
+#[cfg(test)]
 fn lerp(p: Point, q: Point, i: i32, n: i32) -> Point {
     if n == 0 {
         return p;
@@ -821,6 +842,32 @@ impl View<'_> {
     }
     #[inline(never)]
     fn sprites(&self, out: &mut [u16], w: usize, h: usize) {
+        let out = &mut out[..w * h];
+        #[cfg(all(target_arch = "aarch64", unix))]
+        if w >= 320 && h >= 32 && self.word(0) & 0x8000 == 0 {
+            use rayon::prelude::*;
+            let done = POOL.with(|pool| {
+                let Some(pool) = pool else { return false };
+                let lines = h.div_ceil(pool.current_num_threads());
+                pool.install(|| {
+                    out.par_chunks_mut(lines * w)
+                        .enumerate()
+                        .for_each(|(i, rows)| self.sprite_rows(rows, w, h, (i * lines) as i32))
+                });
+                true
+            });
+            if done {
+                return;
+            }
+        }
+        self.sprite_rows(out, w, h, 0)
+    }
+
+    // Each band walks the full list in command order. Charge the same
+    // work limit even for skipped spans so all workers stop at the same
+    // dot. Clip writes in screen coordinates, including diagonal bridges.
+    fn sprite_rows(&self, out: &mut [u16], w: usize, h: usize, start: i32) {
+        let stop_y = start + (out.len() / w) as i32;
         out.fill(0);
         let (mut cx, mut cy) = (0i32, 0i32);
         let mut a = 0;
@@ -875,6 +922,26 @@ impl View<'_> {
                                 [(0, 0); 3]
                             }
                         };
+                        let dir = |t: usize| {
+                            if cmd & 16 != 0 && tw != 0 {
+                                tw - 1 - t
+                            } else {
+                                t
+                            }
+                        };
+                        let marker = |ty: usize, col: usize| {
+                            let q = ty * tw + dir(col);
+                            match mode >> 3 & 7 {
+                                0 | 1 => {
+                                    self.0[(src + q / 2) & 0x7ffff]
+                                        >> (if q & 1 == 0 { 4 } else { 0 })
+                                        & 15
+                                        == 15
+                                }
+                                2..=4 => self.0[(src + q) & 0x7ffff] == 255,
+                                _ => self.word((src + q * 2) & 0x7fffe) == 0x7fff,
+                            }
+                        };
                         let mut plot = |out: &mut [u16],
                                         i: i32,
                                         j: i32,
@@ -882,7 +949,7 @@ impl View<'_> {
                                         mut ty: usize,
                                         horizontal: Point,
                                         edges: [Point; 3]| {
-                            if i < 0 || j < 0 || i > sys.0 || j > sys.1 {
+                            if i < 0 || j < start || i > sys.0 || j > sys.1 || j >= stop_y {
                                 return;
                             }
                             if mode & 0x400 != 0
@@ -898,31 +965,11 @@ impl View<'_> {
                             if cmd & 32 != 0 && th > 0 {
                                 ty = th - 1 - ty
                             }
-                            let dir = |t: usize| {
-                                if cmd & 16 != 0 && tw != 0 {
-                                    tw - 1 - t
-                                } else {
-                                    t
-                                }
-                            };
                             if end {
-                                let marker = |col: usize| {
-                                    let q = ty * tw + dir(col);
-                                    match mode >> 3 & 7 {
-                                        0 | 1 => {
-                                            self.0[(src + q / 2) & 0x7ffff]
-                                                >> (if q & 1 == 0 { 4 } else { 0 })
-                                                & 15
-                                                == 15
-                                        }
-                                        2..=4 => self.0[(src + q) & 0x7ffff] == 255,
-                                        _ => self.word((src + q * 2) & 0x7fffe) == 0x7fff,
-                                    }
-                                };
                                 // HSS drops the end-of-line counter on reduced spans.
                                 // A marker is still transparent unless ECD disables it.
                                 if hss && (horizontal.1 + 1) < tw as i32 {
-                                    if marker(tx) {
+                                    if marker(ty, tx) {
                                         return;
                                     }
                                 } else {
@@ -933,10 +980,10 @@ impl View<'_> {
                                         ends[ty] = 0
                                     }
                                     while scanned[ty] as usize <= tx && ends[ty] < 2 {
-                                        ends[ty] += u8::from(marker(scanned[ty] as usize));
+                                        ends[ty] += u8::from(marker(ty, scanned[ty] as usize));
                                         scanned[ty] += 1;
                                     }
-                                    if ends[ty] >= 2 || marker(tx) {
+                                    if ends[ty] >= 2 || marker(ty, tx) {
                                         return;
                                     }
                                 }
@@ -974,7 +1021,7 @@ impl View<'_> {
                             if key == 0 && mode & 64 == 0 {
                                 return;
                             }
-                            let dst = &mut out[j as usize * w + i as usize];
+                            let dst = &mut out[(j - start) as usize * w + i as usize];
                             if eight {
                                 v &= 255
                             } else if mode & 0x8000 != 0 {
@@ -1007,8 +1054,7 @@ impl View<'_> {
                                 if limit < 0 {
                                     return;
                                 }
-                                for i in 0..=n {
-                                    let (x, y) = lerp(p, q, i, n);
+                                for (i, (x, y)) in line(p, q, n) {
                                     let (u, v) = match k {
                                         0 => ((i, n), (0, n)),
                                         1 => ((n, n), (i, n)),
@@ -1031,9 +1077,8 @@ impl View<'_> {
                                 let packed = format <= 1;
                                 let indexed = (2..=4).contains(&format);
                                 let n = distance(a, d).max(distance(b, c));
-                                for j in 0..=n {
-                                    let p = lerp(a, d, j, n);
-                                    let q = lerp(b, c, j, n);
+                                let mut last_cut = None;
+                                for ((j, p), (_, q)) in line(a, d, n).zip(line(b, c, n)) {
                                     let m = distance(p, q);
                                     limit -= m as i64 + 1;
                                     if limit < 0 {
@@ -1044,50 +1089,62 @@ impl View<'_> {
                                     } else {
                                         sample_axis(j as usize, n as usize + 1, th, cmd & 32 != 0)
                                     };
-                                    if p.1.max(q.1) < 0 || p.1.min(q.1) > sys.1 {
+                                    if p.1.max(q.1) < start
+                                        || p.1.min(q.1) >= stop_y
+                                        || p.1.min(q.1) > sys.1
+                                        || p.0.max(q.0) < 0
+                                        || p.0.min(q.0) > sys.0
+                                    {
+                                        continue;
+                                    }
+                                    if flat && replace && !shaded && p.1 == q.1 {
+                                        let x0 = p.0.min(q.0).max(0);
+                                        let x1 = p.0.max(q.0).min(sys.0);
+                                        if x0 <= x1 {
+                                            let base = (p.1 - start) as usize * w;
+                                            out[base + x0 as usize..=base + x1 as usize].fill(
+                                                (if eight { color & 255 } else { color }) as u16,
+                                            );
+                                        }
                                         continue;
                                     }
                                     let edges = span((j, n));
-                                    let row = if cmd & 32 == 0 || th == 0 {
-                                        ty
-                                    } else {
-                                        th - 1 - ty
-                                    } * tw;
-                                    let free = !end || hss && m + 1 < tw as i32;
-                                    // With reduction, end markers can occur in skipped
-                                    // columns. Keep those spans on the counted path.
-                                    if replace
-                                        && (free
-                                            || (m + 1 >= tw as i32
-                                                && (0..tw).all(|col| {
-                                                    let t = row + col;
-                                                    if packed {
-                                                        self.0[(src + t / 2) & 0x7ffff]
-                                                            >> (4 - (t & 1) * 4)
-                                                            & 15
-                                                            != 15
-                                                    } else if indexed {
-                                                        self.0[(src + t) & 0x7ffff] != 255
-                                                    } else {
-                                                        self.word((src + 2 * t) & 0x7fffe) != 0x7fff
-                                                    }
-                                                })))
-                                    {
+                                    if replace {
+                                        let source_y = if cmd & 32 == 0 || th == 0 {
+                                            ty
+                                        } else {
+                                            th - 1 - ty
+                                        };
+                                        let row = source_y * tw;
+                                        // A reduced span can skip end codes. Find the second
+                                        // in source order once, even if several spans share
+                                        // the row. HSS reductions only hide the markers.
+                                        let stop = if !end || hss && m + 1 < tw as i32 {
+                                            tw
+                                        } else if let Some((_, cut)) =
+                                            last_cut.filter(|&(y, _)| y == source_y)
+                                        {
+                                            cut
+                                        } else {
+                                            let cut = (0..tw)
+                                                .filter(|&x| marker(source_y, x))
+                                                .nth(1)
+                                                .unwrap_or(tw);
+                                            last_cut = Some((source_y, cut));
+                                            cut
+                                        };
                                         let mask = (1usize << (4 + format)) - 1;
                                         let flip = cmd & 16 != 0;
+                                        let column = columns(m as usize + 1, tw, flip, hss, odd);
                                         let mut prev = p;
                                         for (i, (x, y)) in line(p, q, m) {
                                             let sample = if flat {
                                                 Some(color)
                                             } else {
-                                                let u = sample_column(
-                                                    i as usize,
-                                                    m as usize + 1,
-                                                    tw,
-                                                    flip,
-                                                    hss,
-                                                    odd,
-                                                );
+                                                let u = column(i as usize);
+                                                if u >= stop {
+                                                    break;
+                                                }
                                                 let texel = row + if flip { tw - 1 - u } else { u };
                                                 if packed {
                                                     let byte = self.0[(src + texel / 2) & 0x7ffff]
@@ -1138,9 +1195,11 @@ impl View<'_> {
                                                     as u16;
                                                 let mut write = |x: i32, y: i32| {
                                                     if (0..=sys.0).contains(&x)
-                                                        && (0..=sys.1).contains(&y)
+                                                        && (start..=sys.1).contains(&y)
+                                                        && y < stop_y
                                                     {
-                                                        out[y as usize * w + x as usize] = dot;
+                                                        out[(y - start) as usize * w
+                                                            + x as usize] = dot;
                                                     }
                                                 };
                                                 if x != prev.0 && y != prev.1 {
@@ -1227,9 +1286,9 @@ impl View<'_> {
                                     let opaque = mode & 64 != 0;
                                     let mask = if eight { 255 } else { 65535 };
                                     if left < stop {
-                                        for j in top..bottom.min(sys.1 + 1) {
+                                        for j in top.max(start)..bottom.min(sys.1 + 1).min(stop_y) {
                                             let row = (j - y) as usize * tw;
-                                            let at = j as usize * w + left as usize;
+                                            let at = (j - start) as usize * w + left as usize;
                                             let dest = &mut out[at..at + (stop - left) as usize];
                                             let start = (left - x) as usize;
                                             if format == 0 {
@@ -2073,15 +2132,70 @@ pub fn render() -> u32 {
 pub fn gpu_field() -> u32 {
     RASTER.with_borrow_mut(|r| packet(&r.data, &mut r.frame, &mut r.sprite, &mut r.fields))
 }
+// In 8-bit mode each framebuffer word contains one palette index. Pack
+// only the upload buffer, leaving the u16 field history untouched.
+fn pack_indices(data: &mut [u16]) {
+    #[cfg(not(any(
+        target_arch = "wasm32",
+        all(target_arch = "aarch64", target_endian = "little")
+    )))]
+    let mut i = 0;
+    #[cfg(any(
+        target_arch = "wasm32",
+        all(target_arch = "aarch64", target_endian = "little")
+    ))]
+    let mut i = {
+        // SAFETY: Wasm validates SIMD support at module load. Little-endian
+        // ARM64 builds of the native players have NEON enabled.
+        unsafe { pack_vectors(data) }
+    };
+    while i < data.len() / 2 {
+        data[i] = (data[2 * i] & 255) | (data[2 * i + 1] << 8);
+        i += 1;
+    }
+}
+
+#[cfg(any(
+    target_arch = "wasm32",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+#[cfg_attr(target_arch = "wasm32", target_feature(enable = "simd128"))]
+unsafe fn pack_vectors(data: &mut [u16]) -> usize {
+    let ptr = data.as_mut_ptr();
+    let blocks = data.len() / 16;
+    for i in 0..blocks {
+        // SAFETY: each iteration reads 16 words and writes 8. Both
+        // unaligned loads precede the potentially overlapping store.
+        let src = ptr.add(i * 16);
+        let dst = ptr.add(i * 8);
+        #[cfg(target_arch = "wasm32")]
+        {
+            use core::arch::wasm32::*;
+            let a = v128_load(src.cast());
+            let b = v128_load(src.add(8).cast());
+            v128_store(
+                dst.cast(),
+                i8x16_shuffle::<0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30>(a, b),
+            );
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            use core::arch::aarch64::*;
+            let a = vld1q_u8(src.cast());
+            let b = vld1q_u8(src.add(8).cast());
+            vst1q_u8(dst.cast(), vuzp1q_u8(a, b));
+        }
+    }
+    blocks * 8
+}
+
 fn packet(data: &[u8], frame: &mut [u32], sprite: &mut [u16], fields: &mut Fields) -> u32 {
     let size = View(data).draw_field(frame, sprite, fields, true);
     // Only the transport copy is packed. Interlace history remains
     // full width and sprites() clears the raster on the next draw.
     if size != 0 && frame[227] != 0 {
         let dots = ((size >> 16) * (size & 65535)) >> (frame[228] + frame[229]);
-        for i in 0..dots as usize / 2 {
-            sprite[i] = sprite[i * 2] | (sprite[i * 2 + 1] << 8);
-        }
+        pack_indices(&mut sprite[..dots as usize]);
     }
     size
 }
@@ -2220,14 +2334,96 @@ mod accuracy {
         }
     }
     #[test]
+    fn packed_indices_preserve_order_and_tail() {
+        for count in 0..=130 {
+            let mut dots: Vec<u16> = (0..count).map(|i| (i * 173 + 31) & 255).collect();
+            let original = dots.clone();
+            pack_indices(&mut dots);
+            let expected: Vec<_> = original
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| p[0] | p[1] << 8)
+                .collect();
+            assert_eq!(dots[..expected.len()], expected);
+            assert_eq!(dots[expected.len()..], original[expected.len()..]);
+        }
+    }
+    #[test]
+    fn span_columns_match_independent_samples() {
+        for width in (8..=504).step_by(8) {
+            for len in [
+                1,
+                2,
+                7,
+                width / 2 - 1,
+                width / 2,
+                width - 1,
+                width,
+                width + 1,
+                511,
+                8192,
+            ] {
+                for flip in [false, true] {
+                    for (hss, odd) in [(false, 0), (true, 0), (true, 1)] {
+                        let at = columns(len, width, flip, hss, odd);
+                        for i in 0..len {
+                            assert_eq!(at(i), sample_column(i, len, width, flip, hss, odd));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn sprite_bands_preserve_blending_clips_and_order() {
+        let mut d = vec![0; VIDEO_BYTES];
+        // Overlapping primitives cover both sides of each band boundary.
+        for (n, (kind, mode, color, points)) in [
+            (9, 0, 0, [0, 0, 0, 0, 28, 16, 0, 0]),
+            (4, 0, 0x8410, [-1, -1, 32, -1, 32, 19, -1, 19]),
+            (0, 0xc0, 0x30, [3, 3, 0, 0, 0, 0, 0, 0]),
+            (2, 0x0143, 0x8400, [3, -2, 12, 1, 33, 14, 4, 19]),
+            (6, 0, 0xff00, [0, 2, 31, 17, 0, 0, 0, 0]),
+            (4, 3, 0x8200, [8, 1, 21, 5, 24, 17, 1, 12]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let p = n * 32;
+            wr(&mut d, p, kind);
+            wr(&mut d, p + 4, mode);
+            wr(&mut d, p + 6, color);
+            wr(&mut d, p + 8, 128);
+            wr(&mut d, p + 10, 0x210);
+            for (i, x) in points.into_iter().enumerate() {
+                wr(&mut d, p + 12 + i * 2, x as u16);
+            }
+        }
+        wr(&mut d, 192, 0x8000);
+        d[1024..1152].fill(0x23);
+        let v = View(&d);
+        let mut whole = [0; 32 * 19];
+        v.sprite_rows(&mut whole, 32, 19, 0);
+        assert!(whole.iter().any(|&p| p != 0));
+        for lines in [1, 3, 7, 10] {
+            let mut split = [0xffff; 32 * 19];
+            for (i, rows) in split.chunks_mut(32 * lines).enumerate() {
+                v.sprite_rows(rows, 32, 19, (i * lines) as i32);
+            }
+            assert_eq!(split, whole);
+        }
+    }
+    #[test]
     fn line_steps_match_coordinate_rounding() {
         let start = (4, -13);
         for x in -37..=37 {
             for y in -37..=37 {
                 let end = (x, y);
-                let n = distance(start, end);
-                for (i, at) in line(start, end, n) {
-                    assert_eq!(at, lerp(start, end, i, n));
+                for n in [distance(start, end), distance(start, end) + 7] {
+                    for (i, at) in line(start, end, n) {
+                        assert_eq!(at, lerp(start, end, i, n));
+                    }
                 }
             }
         }
@@ -2270,7 +2466,14 @@ mod accuracy {
                         let mut compare = |user: u16| {
                             let mut output = [0; 32 * 12];
                             wr(&mut d, 4, flags | (fmt << 3) | user);
-                            View(&d).sprites(&mut output, 32, 12);
+                            let view = View(&d);
+                            if user == 0 {
+                                for (n, rows) in output.chunks_mut(5 * 32).enumerate() {
+                                    view.sprite_rows(rows, 32, 12, (n * 5) as i32);
+                                }
+                            } else {
+                                view.sprites(&mut output, 32, 12);
+                            }
                             output
                         };
                         // A full-surface user clip is a no-op that forces the

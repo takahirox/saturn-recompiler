@@ -29,8 +29,8 @@ if [ "$(uname -s)" = Darwin ]; then
 <key>CFBundleName</key><string>Saturn AOT</string>
 <key>CFBundleExecutable</key><string>saturn</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.13.0</string>
-<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>0.13.1</string>
+<key>CFBundleVersion</key><string>3</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST

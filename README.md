@@ -6,6 +6,8 @@ An experimental Sega Saturn static recompiler written in Rust. It translates cod
 
 ## Play on the Web
 
+Use a browser with WebAssembly SIMD, shared memory and OffscreenCanvas support.
+
 1. Open the [Web demo](https://takahirox.github.io/saturn-recompiler/) in a new tab. The page may reload once to enable shared memory.
 2. Choose **Insert Disc** and select a CHD, ISO or data-track BIN. For a multi-track image, select the CUE sheet and all its BIN files together.
 3. Choose **Select BIOS** and open your own uncompressed 512 KiB Japanese Saturn BIOS. The included development tests can run without a BIOS.

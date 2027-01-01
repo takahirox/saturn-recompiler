@@ -51,7 +51,7 @@ source = "Cargo.toml Cargo.lock cargo.sh build.sh test.sh package.py serve.py RE
 source += ["examples/analyze.rs", "examples/locate.rs"]
 source += ["src/"+n+".rs" for n in "cartridge cd channel disc dsp dsp_code emit fx fx_code lib machine program registers sound sound_code timing video".split()]
 source += ["site_assets.py", "isolate.js"] + ["web/"+name for name in WEB]
-source += ["tests/"+n for n in "parallel.mjs pages.mjs replay.mjs audio.mjs signal.mjs browser.mjs cue.mjs fixture.py probe.mjs".split()]
+source += ["tests/"+n for n in "video.mjs parallel.mjs pages.mjs replay.mjs audio.mjs signal.mjs browser.mjs cue.mjs fixture.py probe.mjs".split()]
 source += ["desktop.sh","src/bin/saturn.rs","src/arm64.rs","src/native.rs","src/native/android.rs","src/native/gpu.rs","src/native/audio.rs","src/native/scale.wgsl",
            "tests/native.rs","tests/native_fixture.py","tests/native_parity.mjs"]
 source += ["android/"+n for n in "AndroidManifest.xml Core.java Controls.java Player.java bridge.c build.sh cargo.sh".split()]

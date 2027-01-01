@@ -78,11 +78,14 @@ The experimental native targets are Apple Silicon Macs and ARM64 Android devices
 | --- | --- | --- | --- |
 | Generated CPU code | WebAssembly | ARM64 | ARM64 |
 | Video transport | Shared buffer and page masks | Three reusable snapshots | Three reusable direct buffers |
+| VDP1 rasterization | Wasm, SIMD128 index packing | Parallel rows, NEON index packing | Parallel rows, NEON index packing |
 | VDP2 composition | WebGPU | wgpu on Metal | wgpu on Vulkan |
 | Display | OffscreenCanvas | SDL window and Metal layer | SurfaceView and ANativeWindow |
 | Audio output | AudioWorklet | SDL | AudioTrack |
 
 The Wasm emitter and the ARM64 scheduler share scanline budgets in `src/timing.rs`. Memory access, interrupts and audio bus events use the same Rust machine. They keep SH-2 execution ordered within a single thread. Native threads share an immutable ARM64 image. A separate sound machine can execute the compiled 68000 and effects program and exchange ordered events with the main machine. Reads, interrupt observations and field completion synchronize the machines. The extra scheduling overhead can cause underruns, so native players default to processing sound on the main CPU thread.
+
+The Web runtime requires WebAssembly SIMD. In 8-bit sprite mode the renderer packs 16 palette indices per vector operation before GPU upload. The original field history stays in 16-bit words. Native players with at least three available CPUs share a pool of up to three workers between VDP1 and software VDP2 rendering. Each VDP1 worker reads the same command list in order and writes a disjoint range of rows. This preserves blending order and the command budget. If the pool is unavailable, one thread draws all rows.
 
 Rust prepares sprites, field history, layer parameters and rotation data. All three players consume the same packet layout and integer shader in `web/saturn.wgsl`. Native hosts embed the shader at build time and use a second pass to scale the guest texture to a 4:3 viewport. They never need to read back the composed image during playback. Unsupported layer combinations use software composition for that field. Native players can also start in software if GPU initialization fails.
 
