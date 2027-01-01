@@ -8,7 +8,8 @@ import zipfile
 
 root = Path(__file__).resolve().parents[1]
 dest = root / "dist"
-mode = sys.argv[1] if len(sys.argv) == 2 else "web"
+print_web_notices = sys.argv[1:] == ["--web-notices"]
+mode = sys.argv[1] if len(sys.argv) == 2 and not print_web_notices else "web"
 targets = {"web":"wasm32-unknown-unknown", "android":"aarch64-linux-android", "desktop":"aarch64-apple-darwin"}
 metadata = json.loads(subprocess.check_output([
     "sh", "aot/cargo.sh", "metadata", "--format-version", "1",
@@ -40,9 +41,11 @@ for p in packages:
 for body, labels in texts.items():
     notices.append("\n" + ", ".join(labels) + "\n\n" + body)
 third = "\n".join(line.rstrip() for line in "\n".join(notices).split("\n")).encode("utf-8")
-if mode != "web":
+if mode != "web" or print_web_notices:
     sys.stdout.buffer.write(third)
     sys.exit(0)
+if any(path.read_bytes() != third for path in (root/"THIRD-PARTY.txt", dest/"aot/THIRD-PARTY.txt")):
+    raise SystemExit("Refresh THIRD-PARTY.txt with --web-notices and rebuild the Web player before packaging.")
 from site_assets import ASSETS as web, WEB
 source = "Cargo.toml Cargo.lock cargo.sh build.sh test.sh package.py serve.py README.md CHD-LICENSE.md OBJC2-LICENSE.txt".split()
 source += ["examples/analyze.rs", "examples/locate.rs"]

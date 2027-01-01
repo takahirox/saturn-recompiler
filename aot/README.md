@@ -56,6 +56,8 @@ The first test checks backup RAM, cache reuse and execution errors in an isolate
 
 ## Packaging and deployment
 
+After changing dependencies, run `python3 aot/package.py --web-notices > build/web-notices.txt` from the workspace root with the dependencies cached and the `build` directory present. Review the changes, copy the result to `THIRD-PARTY.txt` and rebuild the Web player. Native builds generate their own target-specific notices.
+
 Run `python3 aot/package.py` after building to create the source and Web archives and their checksums under `dist/`. To run an extracted Web archive on a development machine, use `python3 serve.py` from that directory.
 
 GitHub Actions tests pushes to `main` and pull requests. A successful build on `main` deploys only the player files listed in `aot/site_assets.py`. The build generates integrity hashes for the service worker, which caches the player and applies isolation headers within its own scope. It never adds user-selected media to that cache.
