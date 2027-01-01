@@ -22,6 +22,45 @@ use std::{
     time::{Duration, Instant},
 };
 type Result<T> = std::result::Result<T, String>;
+// SDL drains audio in device-sized chunks. A new picture can therefore
+// arrive much earlier than the 735-sample interval between guest fields.
+// Smooth that jitter without sleeping in the input or audio paths.
+const FIELD_TIME: Duration = Duration::from_nanos(16_666_667);
+
+#[derive(Default)]
+struct Presentation {
+    next: Option<Instant>,
+}
+impl Presentation {
+    fn due(&self, now: Instant) -> bool {
+        self.next.is_none_or(|at| now >= at)
+    }
+    fn submitted(&mut self, now: Instant) {
+        // Keep a stable phase across small scheduling delays. After a
+        // missed interval, restart instead of issuing a burst of frames.
+        let at = self
+            .next
+            .filter(|&at| now.saturating_duration_since(at) < FIELD_TIME)
+            .unwrap_or(now);
+        self.next = Some(at + FIELD_TIME);
+    }
+}
+
+#[test]
+fn presentation_tracks_the_audio_period_and_recovers_after_stalls() {
+    let mut clock = Presentation::default();
+    let t = Instant::now();
+    assert!(clock.due(t));
+    clock.submitted(t);
+    assert!(!clock.due(t + Duration::from_millis(12)));
+    assert!(clock.due(t + FIELD_TIME));
+    clock.submitted(t + Duration::from_millis(20));
+    assert!(clock.due(t + FIELD_TIME * 2));
+    clock.submitted(t + FIELD_TIME * 5);
+    assert!(!clock.due(t + FIELD_TIME * 5 + Duration::from_millis(2)));
+    assert!(clock.due(t + FIELD_TIME * 6));
+}
+
 #[derive(Default)]
 struct Controls {
     pad: AtomicU32,
@@ -277,6 +316,7 @@ fn player(o: Options) -> Result<()> {
         let mut last = Instant::now() - Duration::from_secs(1);
         let mut count = 0;
         let mut playing = false;
+        let mut presentation = Presentation::default();
         let mut completed = None;
         let mut total = 0;
         let mut queued = 0;
@@ -349,6 +389,7 @@ fn player(o: Options) -> Result<()> {
             controls.pad.store(pad, Relaxed);
             let paused = controls.paused.load(Relaxed);
             if paused {
+                presentation = Presentation::default();
                 last_feed = Instant::now();
             }
             if paused && playing {
@@ -367,7 +408,13 @@ fn player(o: Options) -> Result<()> {
                     playing = true
                 }
             }
-            if let Ok(buffer) = ready.try_recv() {
+            let now = Instant::now();
+            if let Some(buffer) = presentation
+                .due(now)
+                .then(|| ready.try_recv().ok())
+                .flatten()
+            {
+                presentation.submitted(now);
                 let dims = buffer.2;
                 let (w, h) = (dims >> 16, dims & 65535);
                 let rect = Rect::new(0, 0, w, h);
