@@ -457,3 +457,8 @@ pub fn inspect_loader() -> bool {
 pub fn finish_loader() {
     UNITS.with_borrow_mut(|units| *units = BootUnits::default());
 }
+
+#[cfg(all(target_arch = "aarch64", unix))]
+mod arm64;
+#[cfg(all(target_arch = "aarch64", unix))]
+pub mod native;

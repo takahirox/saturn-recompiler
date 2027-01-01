@@ -3,13 +3,17 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 import zipfile
 
 root = Path(__file__).resolve().parents[1]
 dest = root / "dist"
+mode = sys.argv[1] if len(sys.argv) == 2 else "web"
+targets = {"web":"wasm32-unknown-unknown", "android":"aarch64-linux-android", "desktop":"aarch64-apple-darwin"}
 metadata = json.loads(subprocess.check_output([
     "sh", "aot/cargo.sh", "metadata", "--format-version", "1",
-    "--locked", "--offline", "--filter-platform", "wasm32-unknown-unknown"
+    "--locked", "--offline", "--filter-platform", targets[mode],
+    *(["--features","desktop"] if mode == "desktop" else [])
 ], cwd=root))
 packages = sorted((p for p in metadata["packages"] if p["source"]), key=lambda p: p["name"])
 apache = next(Path(p["manifest_path"]).parent / "LICENSE" for p in packages if p["name"] == "lzma-rust2")
@@ -20,6 +24,9 @@ for p in packages:
     notices.append(f'{label}   {p["license"]}   {p["repository"] or ""}')
     folder = Path(p["manifest_path"]).parent
     files = [f for f in sorted(folder.iterdir()) if f.is_file() and f.name.upper().startswith(("LICENSE","COPYING","NOTICE"))]
+    if p["name"] == "sdl2-sys":
+        binding = next(Path(b["manifest_path"]).parent for b in packages if b["name"] == "sdl2")
+        files += [binding/"LICENSE", folder/"SDL"/"LICENSE.txt"]
     if p["name"] == "chd":
         files.append(root / "aot/CHD-LICENSE.md")
     if not files and "Apache-2.0" in p["license"]:
@@ -31,12 +38,18 @@ for p in packages:
 for body, labels in texts.items():
     notices.append("\n" + ", ".join(labels) + "\n\n" + body)
 third = "\n".join(line.rstrip() for line in "\n".join(notices).split("\n")).encode("utf-8")
+if mode != "web":
+    sys.stdout.buffer.write(third)
+    sys.exit(0)
 from site_assets import ASSETS as web, WEB
 source = "Cargo.toml Cargo.lock cargo.sh build.sh test.sh package.py serve.py README.md CHD-LICENSE.md".split()
 source += ["examples/analyze.rs", "examples/locate.rs"]
 source += ["src/"+n+".rs" for n in "cartridge cd channel disc dsp dsp_code emit fx fx_code lib machine program registers sound sound_code video".split()]
 source += ["site_assets.py", "isolate.js"] + ["web/"+name for name in WEB]
 source += ["tests/"+n for n in "parallel.mjs pages.mjs replay.mjs audio.mjs signal.mjs browser.mjs cue.mjs fixture.py probe.mjs".split()]
+source += ["desktop.sh","src/bin/saturn.rs","src/arm64.rs","src/native.rs","src/native/android.rs",
+           "tests/native.rs","tests/native_fixture.py","tests/native_parity.mjs"]
+source += ["android/"+n for n in "AndroidManifest.xml Core.java Controls.java Player.java bridge.c build.sh cargo.sh".split()]
 manifest = []
 for kind in ("source", "web"):
     out = dest / ("orbit-rust-" + kind + ".zip")

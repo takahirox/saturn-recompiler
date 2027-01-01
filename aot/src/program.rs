@@ -16,7 +16,7 @@ pub struct Program {
     pub external: Vec<bool>,
     pub coefficients: Vec<Vec<u8>>,
     pub spins: Vec<Spin>,
-    blocks: Vec<(Vec<u16>, usize)>,
+    pub(crate) blocks: Vec<(Vec<u16>, usize)>,
     variants: HashMap<usize, (u32, usize, u16)>,
     copies: HashMap<usize, Vec<(usize, usize)>>,
     pub(crate) entries: Vec<u32>,

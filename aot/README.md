@@ -65,3 +65,69 @@ For a self-hosted installation, serve the generated directory over HTTPS. The pa
 ## Implementation limits
 
 The boot loader, bus contention, caches, display timing and audio effects are approximations. Arbitrary self-modifying code, standalone BIOS boot, live disc swapping and executable cartridge code are unsupported. The current presentation layer targets browsers.
+
+## Native players
+
+The experimental native targets are Apple Silicon Macs and ARM64 Android devices. Run the build commands from the repository root with current stable Rust through rustup and Python 3. Use a local CHD, ISO or single data-track BIN and your own uncompressed 512 KiB BIOS. The diagnostic disc below works without a BIOS. Keep the original files accessible until you close the player.
+
+### macOS
+
+Install Xcode Command Line Tools and Homebrew SDL2. The build bundles SDL and its notices in a locally signed app.
+
+```sh
+brew install sdl2
+sh aot/desktop.sh
+open "dist/Saturn AOT.app"
+```
+
+Select the disc in the first dialog. Choose the BIOS in the second dialog or cancel that dialog to boot directly. You can also pass file paths to the command-line player.
+
+```sh
+dist/saturn "/path/to/disc.chd" --bios "/path/to/bios.bin"
+```
+
+Use the arrow keys, Enter for Start, Z/X/C for A/B/C, A/S/D for X/Y/Z and Q/W for L/R. Space pauses and resumes, F11 toggles full screen and Escape exits. Losing focus pauses interactive playback. The build uses an ad hoc signature for local use.
+
+### Android
+
+Use JDK 17, Android SDK Platform 35, Build Tools 35.0.0, NDK 26.1.10909125 and zip. Set `ANDROID_HOME` and optionally `ANDROID_NDK_HOME` if the SDK and NDK live outside the default macOS SDK directory. The APK targets arm64-v8a, API 28 and newer. The script creates a local development signing key under `build/android`. Keep it private. This signing configuration is for local testing only.
+
+```sh
+rustup target add --toolchain stable aarch64-linux-android
+sh aot/android/build.sh
+```
+
+Install `dist/saturn-arm64.apk`. Select **Choose BIOS** and then **Open disc**. Use a local file provider with seekable descriptors. The player supports the on-screen controls, keyboard mapping above and Android digital controller buttons. Rotate for landscape. Pause before switching apps and use **Close** to return to the picker.
+
+To test with a dedicated ARM64 Android Virtual Device, start it in Android Studio, check its emulator serial and substitute that serial below. The explicit target keeps the commands off connected phones.
+
+```sh
+python3 aot/tests/native_fixture.py
+adb -s emulator-5554 install -r dist/saturn-arm64.apk
+adb -s emulator-5554 push build/aot/pad-signal.iso /sdcard/Download/
+adb -s emulator-5554 shell am start -n io.github.takahirox.recompiler/.Player
+```
+
+Open the diagnostic from Downloads without a BIOS. It produces a low-level test signal. Hold Start to change the blue field to red. Release it to return to blue. Check pause, resume, rotation and **Play last selection**. A warm start shows **Cached**. The emulator's graphics driver, audio clock and host load affect frame submissions.
+
+### Verification on Apple Silicon
+
+```sh
+sh aot/cargo.sh test --release --locked --test native -- --nocapture
+sh aot/desktop.sh
+dist/saturn build/aot/pad-signal.iso --frames 180 --start-at 60
+sh aot/build.sh
+node aot/tests/native_parity.mjs
+```
+
+The Rust test generates original disc fixtures and checks cold and cached runs, corruption recovery, both SH-2s, interrupts, the 68000, SCU transfers, SCSP, video, input and backup RAM. The Node comparison uses a fresh temporary home and compares hashes of CPU state, stereo PCM and every output pixel against the single-worker Web implementation. It also accepts a disc path and optional BIOS path. Use `FRAMES` and `START` for field count and Start timing. The desktop player accepts `--headless --frames 600` for unpaced CPU and software raster timings. Those timings exclude device playback, window presentation and first-load compilation.
+
+### Native implementation and limits
+
+The Rust compiler feeds each statically translated integer function directly into the ARM64 backend. The shared intermediate representation uses Wasm operator encoding. The native player runs without a browser, a Wasm engine or an instruction interpreter. BIOS boot can require several inspection passes using already compiled code. Each pass discards its machine state. The final code is immutable during play. An unknown SH-2 target stops execution.
+
+The scheduler interleaves the two SH-2s on one thread to preserve shared-bus ordering. It also clocks sound and both DSPs. A separate thread rasterizes snapshots from a bounded buffer pool. Late video can be skipped while audio and the CPUs continue. SDL or Android presents the result. VDP rasterization is currently software based. The Android FPS label measures submitted pictures.
+
+On macOS the data directory is `~/Library/Application Support/Saturn AOT/`. Android uses app-private, non-backed-up storage. The `arm64` subdirectory holds authenticated, position-independent code. A cold load builds this cache, and a warm load still analyzes the disc and may repeat boot inspection. Clear only the code subdirectory with the app closed if space is needed. Keep the private key and cache on the generating device. Internal backup memory lives in `internal.bkr` and is saved periodically, on pause and on normal exit. Use one player instance at a time. Removing the Android app also removes its saves.
+
+The native players currently support one controller and one disc file per session. Multi-file CUE, cartridge selection, replay slots and the WebGPU renderer remain Web features. Compatibility varies. Passing the comparison establishes agreement with the Web implementation for the tested input, without establishing hardware accuracy.

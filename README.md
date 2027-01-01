@@ -2,9 +2,9 @@
 
 [**Launch the Web demo**](https://takahirox.github.io/saturn-recompiler/)
 
-An experimental Sega Saturn static recompiler written in Rust. It translates code from your disc into WebAssembly and runs it in your browser.
+An experimental Sega Saturn static recompiler written in Rust. It translates code from your disc into WebAssembly for the browser or ARM64 machine code for the [native macOS and Android players](aot/README.md#native-players).
 
-## Play
+## Play on the Web
 
 1. Open the [Web demo](https://takahirox.github.io/saturn-recompiler/) in a new tab. The page may reload once to enable shared memory.
 2. Choose **Insert Disc** and select a CHD, ISO or data-track BIN. For a multi-track image, select the CUE sheet and all its BIN files together.
@@ -45,6 +45,6 @@ To transfer a replay, select its slot and choose **Export**. Start the matching 
 
 ## Development
 
-The Rust compiler generates WebAssembly for the SH-2 CPUs, sound CPU and DSPs. Separate workers handle execution and rendering. The player stops if an SH-2 reaches code it has not compiled.
+The players share the Rust disc analyzer, instruction selection and hardware model. The Web player generates WebAssembly for the SH-2 CPUs, sound CPU and DSPs. The native players lower the same operations to ARM64. Execution and rendering run on separate threads. The player stops if an SH-2 reaches code it has not compiled.
 
 [Build, test and architecture guide](aot/README.md) · [Third-party notices](THIRD-PARTY.txt)

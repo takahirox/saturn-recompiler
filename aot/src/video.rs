@@ -2646,3 +2646,8 @@ fn spans_match_per_dot_rendering() {
         );
     }
 }
+
+#[cfg(all(target_arch = "aarch64", unix))]
+pub(crate) fn draw_native(data: &[u8], out: &mut [u32]) -> u32 {
+    RASTER.with_borrow_mut(|r| View(data).compose(out, &mut r.sprite, &mut r.fields))
+}

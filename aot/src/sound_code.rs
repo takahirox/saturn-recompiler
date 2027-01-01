@@ -588,7 +588,7 @@ pub(super) fn body(driver: &crate::program::Driver, pc: usize, first: u32, guard
     let mut c = Stream {
         data,
         pc,
-        links: Some(Links {
+        links: (guard != 0).then_some(Links {
             driver,
             first,
             guard,

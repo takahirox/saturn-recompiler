@@ -29,7 +29,7 @@ const FX_PTR: u32 = 12;
 const FINISH_FX: u32 = 13;
 // Fixed helper indices follow the runtime imports, preceding the table
 // of translated functions. Each group covers byte, word and long accesses.
-const HIGH_READ: u32 = FINISH_FX + 1;
+pub(crate) const HIGH_READ: u32 = FINISH_FX + 1;
 const HIGH_WRITE: u32 = HIGH_READ + 3;
 const SOUND_READ: u32 = HIGH_WRITE + 3;
 const SOUND_WRITE: u32 = SOUND_READ + 3;
@@ -709,4 +709,31 @@ fn static_successors_include_delay_slots_and_signed_offsets() {
     assert_eq!(successors(&[0x2102], 1), [Some(1), None]);
     assert_eq!(successors(&[0x402b, 9], 1), [None, None]);
     assert_eq!(successors(&[0xa001], 1), [None, None]);
+}
+
+// Share the instruction selection with Web. Native blocks go straight to
+// the ARM backend, without a module, linear memory or Wasm runtime.
+#[cfg(all(target_arch = "aarch64", unix))]
+pub(crate) fn native_blocks(
+    p: &crate::program::Program,
+    mut push: impl FnMut(Function, u32, bool) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let mut scratch = BlockCode::default();
+    for (w, n) in &p.blocks {
+        push(body(&mut scratch, w, *n, [0; 2], 0), 24, false)?;
+    }
+    for d in &p.drivers {
+        for pc in (0..d.image.len() / 2).map(|i| i * 2) {
+            push(sound_code::body(d, pc, 0, 0), 24, false)?;
+        }
+    }
+    let mut pair = Function::new([]);
+    w!(pair;[PC] (4) I32Add End);
+    push(pair, 24, false)?;
+    for image in &p.dsp {
+        for (i, &op) in image.iter().enumerate() {
+            push(dsp_code::body(op, i as u32), 288, false)?;
+        }
+    }
+    push(fx_code::render(&p.effects), crate::fx::RING + 65536, true)
 }
