@@ -546,6 +546,12 @@ for (const filename of process.argv.slice(2)) {
         assert.equal(read(0x25f80004, 2) & 4, 4);
         break;
       }
+      case "handoff.iso":
+        assert.equal(st(16), 8192);
+        assert.equal(read(0x06004100), 8192);
+        assert.equal(read(0x06004104), 8192);
+        assert(st(4) > 0);
+        break;
       case "cache.iso":
       case "capture.iso":
       case "dual.iso":

@@ -51,10 +51,18 @@ fn advance(code: &Code, f: u32, pad: u32) {
         };
         for y in 0..LINES {
             let (steps, budget) = if m.slave { DUAL } else { SOLO };
-            for j in 0..steps {
-                let line = if j == 0 { y } else { LINES };
-                run(m, 0, budget, line);
-                run(m, 1, budget, line);
+            run(m, 0, budget, y);
+            run(m, 1, budget, y);
+            // Only the first pair delivers scanline events. Continue in
+            // bus order and resample slave power after every master turn.
+            for _ in 1..steps {
+                for cpu in 0..2 {
+                    if m.error == 0 && (cpu == 0 || m.slave) {
+                        m.active = cpu;
+                        m.grant_slice(budget, LINES);
+                        unsafe { code.run(m, false) }
+                    }
+                }
             }
             run(m, 2, SOUND_CYCLES, y);
             if m.audio.fx.pending {

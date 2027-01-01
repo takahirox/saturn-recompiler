@@ -40,6 +40,7 @@ unsafe extern "C" fn orbit_slice(
     fx: *const u8,
     count: usize,
     machine: *mut Machine,
+    first: u32,
 ) {
     naked_asm!(
         r#"
@@ -55,7 +56,10 @@ unsafe extern "C" fn orbit_slice(
     mov x19,x0
     mov x20,x1
     mov x28,x2
-    cbz x3, 2f
+    cbnz x3, 7f
+    mov w0,w6
+    b 6f
+7:
     adr x27, 5f
     blr x3
 5:
@@ -65,6 +69,7 @@ unsafe extern "C" fn orbit_slice(
     ldr x8,[x20,#16]
     blr x8
     tbnz w0,#31,3f
+6:
     ldr x8,[sp,#336]
     cmp x0,x8
     b.hs 3f
@@ -301,6 +306,18 @@ impl Code {
     }
     // The caller must have prepared this CPU or a pending effect batch.
     pub(super) unsafe fn run(&self, m: &mut Machine, fx: bool) {
+        // Resolve the first block before saving the ARM64 register set.
+        // A sleeping CPU, cycle debt or a folded polling loop can finish
+        // the entire slice here. Effects have a separate fixed entry.
+        let first = if fx {
+            0
+        } else {
+            let next = m.link();
+            if next < 0 {
+                return;
+            }
+            next as u32
+        };
         // Both pointers are borrowed only for this synchronous slice.
         // Guest register access and Rust callbacks never overlap.
         let machine = ptr::from_mut(m);
@@ -322,6 +339,7 @@ impl Code {
             },
             self.entries.len() - 1,
             machine,
+            first,
         )
     }
 }

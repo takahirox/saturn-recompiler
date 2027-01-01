@@ -109,6 +109,17 @@ b=make([0xd10f,0xe225,0x2122,0xd30f,0xd40f,0x2342,0xd50f,0xe602,0x2560,
 struct.pack_into(">8H2I",b,19*2048+128,0xd103,0xe205,0x2122,0x6012,0xd302,
                  0x2302,0xaffe,9,0xc0000ffc,0x06004100)
 (root/"cache.iso").write_bytes(b)
+# The master posts one sequence number at a time. The slave increments
+# its own counter for each new number and acknowledges in a separate word.
+# This runs across many scheduler boundaries, including the initial SSHON.
+b=make([0xd10f,0xd210,0x2122,0xd310,0xe402,0x2340,0xd50f,0xd610,0xe700,
+        0x6052,0x3070,0x8bfc,0x7701,0x1571,0x4610,0x8bf8,
+        0x6052,0x3070,0x8bfc,0xaffe,9],
+       [0x06000250,0x06004080,0x2010001f,0x06004100,8192])
+struct.pack_into(">9H",b,19*2048+128,0xd504,0xe700,0x5051,0x3070,0x89fc,
+                 0x7701,0x2572,0xaff9,9)
+struct.pack_into(">I",b,19*2048+148,0x06004100)
+(root/"handoff.iso").write_bytes(b)
 # Read two TOC words through the fixed CD port. Copy them to work RAM
 # (DMA2), read them back and split them across the B bus (DMA1).
 dsp("dspio",[

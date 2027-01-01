@@ -22,6 +22,7 @@ fn fixtures() {
         "branch",
         "sum",
         "cache",
+        "handoff",
         "capture",
         "colors",
         "backup",
@@ -82,6 +83,12 @@ fn fixtures() {
             match name {
                 "branch" => assert_eq!(stat(16), 4),
                 "sum" => assert_eq!(read(0x6004100, 4), 0x1a987290),
+                "handoff" => {
+                    assert_eq!(stat(16), 8192);
+                    assert_eq!(read(0x06004100, 4), 8192);
+                    assert_eq!(read(0x06004104, 4), 8192);
+                    assert!(stat(4) > 0);
+                }
                 "capture" | "cache" => {
                     assert_eq!(stat(16), 42);
                     assert!(stat(4) > 0)
