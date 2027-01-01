@@ -253,7 +253,7 @@ public final class Player extends Activity {
             display=new Display();video=new Thread(display,"Saturn video");video.start();
             int f=0,peak=0,pad=0;
             boolean debug=(getApplicationInfo().flags&2)!=0;
-            long last=System.nanoTime();
+            long last=System.nanoTime(),deadline=0;
             // Prime the queue before starting the device clock.
             boolean playing=false;
             while(!stop){
@@ -263,7 +263,22 @@ public final class Player extends Activity {
                     if(!Core.flush())throw new IOException("Backup save failed");
                     while(paused&&!stop)Thread.sleep(30);
                     if(!stop&&playing)track.play();
-                    last=System.nanoTime();continue;
+                    last=System.nanoTime();
+                    deadline=0;
+                    continue;
+                }
+                // AudioTrack can unblock several writes at once. After
+                // priming, pace input and snapshots at 735 samples per field
+                // so those bursts do not exhaust the video buffer pool.
+                if(playing&&f>=4){
+                    long now=System.nanoTime();
+                    long due=deadline==0?now:deadline+16_666_667L;
+                    long wait=due-now;
+                    // Keep phase across brief delays. Drop stale deadlines
+                    // after a stall longer than three fields.
+                    deadline=wait < -50_000_000L?now:due;
+                    if(wait>0)Thread.sleep(wait/1_000_000L,(int)(wait%1_000_000L));
+                    if(paused||stop)continue;
                 }
                 int input=controls.sample();pad|=input;
                 int code=Core.field(f++,input,pcm);
