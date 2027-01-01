@@ -117,6 +117,8 @@ public final class Player extends Activity {
                 setMeasuredDimension(width,width*3/4);
             }
         };
+        // The software rasterizer already produces four-byte RGBA pixels.
+        screen.getHolder().setFormat(PixelFormat.RGBA_8888);
         screen.getHolder().setFixedSize(320,224);
         root.addView(screen,screenLayout());
         controls=new Controls(this);root.addView(controls);
@@ -180,6 +182,19 @@ public final class Player extends Activity {
             ByteBuffer v=free.poll();
             if(v!=null){Core.snapshot(v);frames.add(v);}
         }
+        // A resize or surface replacement can invalidate a locked buffer
+        // before the compositor accepts it. Only retry failed submissions.
+        int rejected;
+        boolean post(SurfaceHolder holder,Canvas canvas){
+            try{
+                holder.unlockCanvasAndPost(canvas);
+                rejected=0;
+                return true;
+            }catch(IllegalArgumentException|IllegalStateException stale){
+                if(++rejected>3)throw stale;
+                return false;
+            }
+        }
         public void run(){
             ByteBuffer pixels=Core.buffer(Core.PIXELS);
             Bitmap bitmap=null;
@@ -201,11 +216,13 @@ public final class Player extends Activity {
                     Canvas canvas;
                     try{canvas=holder.lockCanvas();}catch(IllegalStateException unavailable){continue;}
                     if(canvas==null)continue;
+                    boolean posted;
                     try{
                         int width=canvas.getWidth(),height=canvas.getHeight();
                         if(width==w&&height==h)canvas.drawBitmap(bitmap,0,0,null);
                         else canvas.drawBitmap(bitmap,null,new Rect(0,0,width,height),paint);
-                    }finally{holder.unlockCanvasAndPost(canvas);}
+                    }finally{posted=post(holder,canvas);}
+                    if(!posted)continue;
                     drawn.incrementAndGet();
                 }
             }catch(InterruptedException finished){Thread.currentThread().interrupt();}
