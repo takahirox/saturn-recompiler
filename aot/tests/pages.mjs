@@ -9,6 +9,7 @@ const types = {
   js: "text/javascript",
   mjs: "text/javascript",
   css: "text/css",
+  wgsl: "text/plain",
   txt: "text/plain",
   wasm: "application/wasm",
   svg: "image/svg+xml",

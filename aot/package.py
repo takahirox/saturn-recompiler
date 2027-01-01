@@ -29,6 +29,8 @@ for p in packages:
         files += [binding/"LICENSE", folder/"SDL"/"LICENSE.txt"]
     if p["name"] == "chd":
         files.append(root / "aot/CHD-LICENSE.md")
+    if p["repository"] == "https://github.com/madsmtm/objc2" and p["license"]=="MIT":
+        files.append(root / "aot/OBJC2-LICENSE.txt")
     if not files and "Apache-2.0" in p["license"]:
         files.append(apache)
     if not files:
@@ -42,12 +44,12 @@ if mode != "web":
     sys.stdout.buffer.write(third)
     sys.exit(0)
 from site_assets import ASSETS as web, WEB
-source = "Cargo.toml Cargo.lock cargo.sh build.sh test.sh package.py serve.py README.md CHD-LICENSE.md".split()
+source = "Cargo.toml Cargo.lock cargo.sh build.sh test.sh package.py serve.py README.md CHD-LICENSE.md OBJC2-LICENSE.txt".split()
 source += ["examples/analyze.rs", "examples/locate.rs"]
-source += ["src/"+n+".rs" for n in "cartridge cd channel disc dsp dsp_code emit fx fx_code lib machine program registers sound sound_code video".split()]
+source += ["src/"+n+".rs" for n in "cartridge cd channel disc dsp dsp_code emit fx fx_code lib machine program registers sound sound_code timing video".split()]
 source += ["site_assets.py", "isolate.js"] + ["web/"+name for name in WEB]
 source += ["tests/"+n for n in "parallel.mjs pages.mjs replay.mjs audio.mjs signal.mjs browser.mjs cue.mjs fixture.py probe.mjs".split()]
-source += ["desktop.sh","src/bin/saturn.rs","src/arm64.rs","src/native.rs","src/native/android.rs",
+source += ["desktop.sh","src/bin/saturn.rs","src/arm64.rs","src/native.rs","src/native/android.rs","src/native/gpu.rs","src/native/audio.rs","src/native/scale.wgsl",
            "tests/native.rs","tests/native_fixture.py","tests/native_parity.mjs"]
 source += ["android/"+n for n in "AndroidManifest.xml Core.java Controls.java Player.java bridge.c build.sh cargo.sh".split()]
 manifest = []

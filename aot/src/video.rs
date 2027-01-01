@@ -1418,8 +1418,8 @@ impl View<'_> {
         }
         Some(end)
     }
-    // Packet ABI shared with gpu.mjs. Only prepared video data crosses
-    // this boundary. CPU state, including field history, stays in Wasm.
+    // Packet ABI shared with saturn.wgsl. Only prepared video data crosses
+    // this boundary. CPU state, including field history, stays on the CPU.
     fn packet(&self, p: &mut [u32], w: usize, h: usize, layers: &[Layer]) {
         let wide = w >= 640;
         let tall = h >= 448;
@@ -2071,17 +2071,37 @@ pub fn render() -> u32 {
 }
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub fn gpu_field() -> u32 {
-    RASTER.with_borrow_mut(|r| {
-        let size = View(&r.data).draw_field(&mut r.frame, &mut r.sprite, &mut r.fields, true);
-        // Only the transport copy is packed. Interlace history remains
-        // full width and sprites() clears the raster on the next draw.
-        if size != 0 && r.frame[227] != 0 {
-            let dots = ((size >> 16) * (size & 65535)) >> (r.frame[228] + r.frame[229]);
-            for i in 0..dots as usize / 2 {
-                r.sprite[i] = r.sprite[i * 2] | (r.sprite[i * 2 + 1] << 8);
-            }
+    RASTER.with_borrow_mut(|r| packet(&r.data, &mut r.frame, &mut r.sprite, &mut r.fields))
+}
+fn packet(data: &[u8], frame: &mut [u32], sprite: &mut [u16], fields: &mut Fields) -> u32 {
+    let size = View(data).draw_field(frame, sprite, fields, true);
+    // Only the transport copy is packed. Interlace history remains
+    // full width and sprites() clears the raster on the next draw.
+    if size != 0 && frame[227] != 0 {
+        let dots = ((size >> 16) * (size & 65535)) >> (frame[228] + frame[229]);
+        for i in 0..dots as usize / 2 {
+            sprite[i] = sprite[i * 2] | (sprite[i * 2 + 1] << 8);
         }
-        size
+    }
+    size
+}
+#[cfg(all(target_arch = "aarch64", unix))]
+pub(crate) fn prepare_gpu<R>(data: &[u8], send: impl FnOnce(u32, &[u32], &[u16]) -> R) -> R {
+    RASTER.with_borrow_mut(|r| {
+        let size = packet(data, &mut r.frame, &mut r.sprite, &mut r.fields);
+        if size == 0 {
+            // The rejected mode has not touched the field history.
+            let wh = View(data).compose(&mut r.frame, &mut r.sprite, &mut r.fields);
+            send(wh, &r.frame[..((wh >> 16) * (wh & 65535)) as usize], &[])
+        } else {
+            let dots = ((size >> 16) * (size & 65535)) >> (r.frame[228] + r.frame[229]);
+            let count = dots >> u32::from(r.frame[227] != 0);
+            send(
+                size,
+                &r.frame[..r.frame[15] as usize],
+                &r.sprite[..count as usize],
+            )
+        }
     })
 }
 #[cfg_attr(target_arch = "wasm32", no_mangle)]

@@ -8,6 +8,7 @@ mod fx;
 mod machine;
 mod program;
 mod sound;
+mod timing;
 use machine::*;
 /// Host-independent analysis result. Code is only emitted by an explicit
 /// compile call. The caller owns the returned bytes and any local cache.
@@ -239,14 +240,14 @@ fn prepare_on(m: &mut Machine, cpu: usize, budget: i32, line: u32, field: u32) -
         m.audio.starts = 0;
         m.audio.pcm.clear()
     }
-    if cpu == 2 || (cpu == 0 && line < 263 && !m.sound && m.drive.playing) {
+    if cpu == 2 || (cpu == 0 && line < timing::LINES && !m.sound && m.drive.playing) {
         if m.port.width != 0 {
             m.send_cd(line, true);
         } else {
             m.audio_tick(line)
         }
     }
-    if cpu < 2 && line < 263 {
+    if cpu < 2 && line < timing::LINES {
         m.line = line;
         m.field = field;
         m.event();

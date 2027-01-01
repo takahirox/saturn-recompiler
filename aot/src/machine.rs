@@ -284,6 +284,18 @@ impl Default for PlotBuffers {
         }
     }
 }
+// Adjacent 16 KiB pages use one memcpy or GPU upload.
+pub(crate) fn page_runs(mut pages: u32, mut copy: impl FnMut(std::ops::Range<usize>)) {
+    while pages != 0 {
+        let first = pages.trailing_zeros();
+        let end = first + (pages >> first).trailing_ones();
+        copy((first as usize) << 14..(end as usize) << 14);
+        if end == 32 {
+            break;
+        }
+        pages &= u32::MAX << end;
+    }
+}
 impl PlotBuffers {
     fn automatic(&mut self, source: &[u8]) {
         if self.shown.is_empty() {
@@ -291,17 +303,9 @@ impl PlotBuffers {
             self.writes = u32::MAX;
         }
         self.ready |= self.writes;
-        let mut pages = std::mem::take(&mut self.writes);
-        while pages != 0 {
-            let first = pages.trailing_zeros();
-            let end = first + (pages >> first).trailing_ones();
-            let span = (first as usize) << 14..(end as usize) << 14;
+        page_runs(std::mem::take(&mut self.writes), |span| {
             self.shown[span.clone()].copy_from_slice(&source[span]);
-            if end == 32 {
-                break;
-            }
-            pages &= u32::MAX << end;
-        }
+        });
     }
     fn take_dirty(&mut self) -> u32 {
         if self.shown.is_empty() {
@@ -398,6 +402,23 @@ impl Machine {
         let (list, rest) = out.split_at_mut(0x80000);
         list.copy_from_slice(&self.plots.shown[..0x80000]);
         rest.copy_from_slice(&live[0x80000..]);
+    }
+    #[cfg(all(target_arch = "aarch64", unix))]
+    pub(crate) fn publish(&self, out: &mut [u8], plot: u32, bg: u32) {
+        let live = &self.ram[VIDEO..VIDEO + VIDEO_BYTES];
+        let shown = if self.plots.shown.is_empty() {
+            live
+        } else {
+            &self.plots.shown
+        };
+        page_runs(plot, |span| out[span.clone()].copy_from_slice(&shown[span]));
+        page_runs(bg, |span| {
+            let dst = 0x100000 + span.start..0x100000 + span.end;
+            out[dst.clone()].copy_from_slice(&live[dst]);
+        });
+        // Palette, registers and per-line colors always travel together.
+        out[0x180000..].copy_from_slice(&live[0x180000..]);
+        out[0x1813f9] = 1;
     }
     pub fn video_ptr(&mut self) -> *const u8 {
         if self.plots.shown.is_empty() {

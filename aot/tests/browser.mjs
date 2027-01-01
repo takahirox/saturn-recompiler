@@ -18,6 +18,7 @@ for (const name of [
   "sound.mjs",
   "render.mjs",
   "gpu.mjs",
+  "saturn.wgsl",
   "orbit_aot.wasm",
   "THIRD-PARTY.txt",
 ])
@@ -74,6 +75,7 @@ try {
     "/engine.mjs",
     "/render.mjs",
     "/gpu.mjs",
+    "/saturn.wgsl",
     "/app.css",
     "/orbit_aot.wasm",
     "/THIRD-PARTY.txt",

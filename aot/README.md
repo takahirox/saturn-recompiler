@@ -70,6 +70,22 @@ The boot loader, bus contention, caches, display timing and audio effects are ap
 
 The experimental native targets are Apple Silicon Macs and ARM64 Android devices. Run the build commands from the repository root with current stable Rust through rustup and Python 3. Use a local CHD, ISO or single data-track BIN and your own uncompressed 512 KiB BIOS. The diagnostic disc below works without a BIOS. Keep the original files accessible until you close the player.
 
+### Shared execution and graphics
+
+| Component | Web | macOS | Android |
+| --- | --- | --- | --- |
+| Generated CPU code | WebAssembly | ARM64 | ARM64 |
+| Video transport | Shared buffer and page masks | Three reusable snapshots | Three reusable direct buffers |
+| VDP2 composition | WebGPU | wgpu on Metal | wgpu on Vulkan |
+| Display | OffscreenCanvas | SDL window and Metal layer | SurfaceView and ANativeWindow |
+| Audio output | AudioWorklet | SDL | AudioTrack |
+
+The Wasm emitter and the ARM64 scheduler share scanline budgets in `src/timing.rs`. Memory access, interrupts and audio bus events use the same Rust machine. They keep SH-2 execution ordered within a single thread. Native threads share an immutable ARM64 image. A separate sound machine can execute the compiled 68000 and effects program and exchange ordered events with the main machine. Reads, interrupt observations and field completion synchronize the machines. The extra scheduling overhead can cause underruns, so native players default to processing sound on the main CPU thread.
+
+Rust prepares sprites, field history, layer parameters and rotation data. All three players consume the same packet layout and integer shader in `web/saturn.wgsl`. Native hosts embed the shader at build time and use a second pass to scale the guest texture to a 4:3 viewport. They never need to read back the composed image during playback. Unsupported layer combinations use software composition for that field. Native players can also start in software if GPU initialization fails.
+
+Video writes mark 16 KiB pages. Native publication accumulates a separate mask per retained buffer, including changes since that particular buffer last circulated. The GPU tracks changes since its last successful upload, including fields handled by the software path. Registers and palettes are copied each time. A full queue can skip video while execution continues.
+
 ### macOS
 
 Install Xcode Command Line Tools and Homebrew SDL2. The build bundles SDL and its notices in a locally signed app.
@@ -86,7 +102,7 @@ Select the disc in the first dialog. Choose the BIOS in the second dialog or can
 dist/saturn "/path/to/disc.chd" --bios "/path/to/bios.bin"
 ```
 
-Use the arrow keys, Enter for Start, Z/X/C for A/B/C, A/S/D for X/Y/Z and Q/W for L/R. Space pauses and resumes, F11 toggles full screen and Escape exits. Losing focus pauses interactive playback. The build uses an ad hoc signature for local use.
+Use the arrow keys, Enter for Start, Z/X/C for A/B/C, A/S/D for X/Y/Z and Q/W for L/R. Space pauses and resumes, F11 toggles full screen and Escape exits. Losing focus pauses interactive playback. The build uses an ad hoc signature for local use. Set `SATURN_SOFTWARE=1` before launching the command-line player to compare with CPU composition. Set `SATURN_PARALLEL_AUDIO=1` to test the experimental sound thread. The Metal worker submits GPU work before waiting for its next presentation deadline.
 
 ### Android
 
@@ -108,26 +124,27 @@ adb -s emulator-5554 push build/aot/pad-signal.iso /sdcard/Download/
 adb -s emulator-5554 shell am start -n io.github.takahirox.recompiler/.Player
 ```
 
-Open the diagnostic from Downloads without a BIOS. It produces a low-level test signal. Hold Start to change the blue field to red. Release it to return to blue. Check pause, resume, rotation and **Play last selection**. A warm start shows **Cached**. The emulator's graphics driver, audio clock and host load affect frame submissions.
+Open the diagnostic from Downloads without a BIOS. It produces a low-level test signal. Hold Start to change the blue field to red. Release it to return to blue. Check pause, resume, rotation and **Play last selection**. A warm start shows **Cached**. The frame counter shows the active renderer. **Vulkan · CPU** means that the current field used CPU composition followed by Vulkan presentation. The **Parallel audio** option applies when opening a disc. Leave it off if playback stutters. The emulator's graphics driver, audio clock and host load affect frame submissions.
 
 ### Verification on Apple Silicon
 
 ```sh
 sh aot/cargo.sh test --release --locked --test native -- --nocapture
+sh aot/cargo.sh test --release --locked --lib compare_composition -- --ignored --nocapture
 sh aot/desktop.sh
 dist/saturn build/aot/pad-signal.iso --frames 180 --start-at 60
 sh aot/build.sh
 node aot/tests/native_parity.mjs
 ```
 
-The Rust test generates original disc fixtures and checks cold and cached runs, corruption recovery, both SH-2s, interrupts, the 68000, SCU transfers, SCSP, video, input and backup RAM. The Node comparison uses a fresh temporary home and compares hashes of CPU state, stereo PCM and every output pixel against the single-worker Web implementation. It also accepts a disc path and optional BIOS path. Use `FRAMES` and `START` for field count and Start timing. The desktop player accepts `--headless --frames 600` for unpaced CPU and software raster timings. Those timings exclude device playback, window presentation and first-load compilation.
+The optional GPU test requires a real adapter. It compares all channels of 48 generated images against CPU rendering and times two output sizes. The Rust integration test generates original disc fixtures and checks cold and cached runs, corruption recovery, both SH-2s, interrupts, the 68000, SCU transfers, SCSP, video, input and backup RAM. The Node comparison uses a fresh temporary home and compares hashes of CPU state, stereo PCM and every output pixel against the single-worker Web implementation. It also accepts a disc path and optional BIOS path. Use `FRAMES` and `START` for field count and Start timing. The desktop player accepts `--headless --frames 600` for unpaced CPU and software raster timings. Those timings exclude device playback, window presentation and first-load compilation.
 
 ### Native implementation and limits
 
 The Rust compiler feeds each statically translated integer function directly into the ARM64 backend. The shared intermediate representation uses Wasm operator encoding. The native player runs without a browser, a Wasm engine or an instruction interpreter. BIOS boot can require several inspection passes using already compiled code. Each pass discards its machine state. The final code is immutable during play. Known 68000 instruction sequences use direct ARM64 branches. Each branch checks the remaining cycle budget and the current instruction bytes. Changed destinations return to the checked linker. An unknown SH-2 target stops execution.
 
-The scheduler interleaves the two SH-2s on one thread to preserve shared-bus ordering. It also clocks sound and both DSPs. A separate thread rasterizes snapshots from a bounded buffer pool. Once sprite drawing and framebuffer history are complete, up to three workers compose disjoint bands of 16 scanlines. Each band keeps both lines of a rotation pair together. With fewer than three available CPUs or if worker creation fails, the render thread composes the entire field. Late video can be skipped while audio and the CPUs continue. SDL or Android presents the result. VDP rasterization is currently software based. The Android FPS label measures submitted pictures.
+Native software composition can divide the picture into 16-line bands across up to three workers. The GPU path uses the same CPU sprite rasterizer. Android samples input on a 60 Hz clock after priming playback. It absorbs short bursts of jitter with a bounded delay after GPU submission. The FPS label measures submitted frames. Display scanout, battery use and sustained performance depend on the host.
 
 On macOS the data directory is `~/Library/Application Support/Saturn AOT/`. Android uses app-private, non-backed-up storage. The `arm64` subdirectory holds authenticated, position-independent code. A cold load builds this cache, and a warm load still analyzes the disc and may repeat boot inspection. Clear only the code subdirectory with the app closed if space is needed. Keep the private key and cache on the generating device. Internal backup memory lives in `internal.bkr` and is saved periodically, on pause and on normal exit. Use one player instance at a time. Removing the Android app also removes its saves.
 
-The native players currently support one controller and one disc file per session. Multi-file CUE, cartridge selection, replay slots and the WebGPU renderer remain Web features. Compatibility varies. Passing the comparison establishes agreement with the Web implementation for the tested input, without establishing hardware accuracy.
+The native players currently support one controller and one disc file per session. Multi-file CUE, cartridge selection and replay slots remain Web features. Compatibility varies. Passing the comparison establishes agreement with the Web implementation for the tested input, without establishing hardware accuracy.

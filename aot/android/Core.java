@@ -16,6 +16,9 @@ final class Core {
     static native int stage();
     static native int stat(int index);
     static native int field(int frame, int pad, ByteBuffer pcm);
-    static native void snapshot(ByteBuffer video);
+    static native int snapshot(ByteBuffer video,int slot);
+    static native int present(android.view.Surface surface,int generation,int width,int height,ByteBuffer video,int dirty,long lag);
+    static native boolean parallelAudio();
+    static native void detach();
     static native int draw(ByteBuffer video, ByteBuffer pixels);
 }

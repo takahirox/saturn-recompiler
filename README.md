@@ -45,6 +45,6 @@ To transfer a replay, select its slot and choose **Export**. Start the matching 
 
 ## Development
 
-The players share the Rust disc analyzer, instruction selection and hardware model. The Web player generates WebAssembly for the SH-2 CPUs, sound CPU and DSPs. The native players lower the same operations to ARM64. Execution and rendering run on separate threads. The player stops if an SH-2 reaches code it has not compiled.
+The players share the Rust disc analyzer, instruction selection, scanline budgets, hardware model and VDP2 composition shader. The browser uses WebGPU. The native players use wgpu with Metal on Apple Silicon and Vulkan on ARM64 Android. The Web player generates WebAssembly for the SH-2 CPUs, sound CPU and DSPs. The native players lower the same operations to ARM64. Execution and rendering run on separate threads. The player stops if an SH-2 reaches code it has not compiled.
 
 [Build, test and architecture guide](aot/README.md) · [Third-party notices](THIRD-PARTY.txt)

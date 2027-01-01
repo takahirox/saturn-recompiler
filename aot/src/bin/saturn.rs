@@ -38,13 +38,10 @@ impl Presentation {
         self.next.is_none_or(|at| now >= at)
     }
     fn submitted(&mut self, now: Instant) {
-        // Keep a stable phase across small scheduling delays. After a
-        // missed interval, restart instead of issuing a burst of frames.
-        let at = self
-            .next
-            .filter(|&at| now.saturating_duration_since(at) < FIELD_TIME)
-            .unwrap_or(now);
-        self.next = Some(at + FIELD_TIME);
+        // Keep phase across small delays. After a stall recover at most
+        // a quarter field, so queued pictures cannot arrive back to back.
+        let late = now.saturating_duration_since(self.next.unwrap_or(now));
+        self.next = Some(now + FIELD_TIME - late.min(FIELD_TIME / 4));
     }
 }
 
@@ -58,9 +55,12 @@ fn presentation_tracks_the_audio_period_and_recovers_after_stalls() {
     assert!(clock.due(t + FIELD_TIME));
     clock.submitted(t + Duration::from_millis(20));
     assert!(clock.due(t + FIELD_TIME * 2));
-    clock.submitted(t + FIELD_TIME * 5);
-    assert!(!clock.due(t + FIELD_TIME * 5 + Duration::from_millis(2)));
-    assert!(clock.due(t + FIELD_TIME * 6));
+    for delay in [FIELD_TIME - Duration::from_millis(1), FIELD_TIME * 3] {
+        let now = clock.next.unwrap() + delay;
+        clock.submitted(now);
+        assert!(!clock.due(now + Duration::from_millis(12)));
+        assert!(clock.due(now + Duration::from_millis(13)));
+    }
 }
 
 #[derive(Default)]
@@ -158,6 +158,9 @@ fn launch(o: &Options) -> Result<bool> {
     let t = Instant::now();
     // This path is under the local user's home. Disc selection cannot change it.
     let hit = unsafe { open(file, &rom, &dir, false) }?;
+    if env::var_os("SATURN_PARALLEL_AUDIO").is_some() {
+        parallel_audio()?;
+    }
     println!(
         "ARM64 · {} blocks · {} · {:.2}s",
         stat(9),
@@ -235,21 +238,88 @@ fn rgba(pixels: &[u32]) -> &[u8] {
     // The ARM64 players use little-endian RGBA words.
     unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast(), std::mem::size_of_val(pixels)) }
 }
+#[cfg(target_os = "macos")]
+struct MetalView(sdl2::sys::SDL_MetalView);
+#[cfg(target_os = "macos")]
+impl Drop for MetalView {
+    fn drop(&mut self) {
+        unsafe { sdl2::sys::SDL_Metal_DestroyView(self.0) }
+    }
+}
+#[cfg(target_os = "macos")]
+fn metal(window: &sdl2::video::Window) -> Option<(MetalView, gpu::Display)> {
+    if std::env::var_os("SATURN_SOFTWARE").is_some() {
+        return None;
+    }
+    // Create and destroy SDL's view on the UI thread. The render worker
+    // owns its surface and is joined before this guard leaves scope.
+    unsafe {
+        let view = sdl2::sys::SDL_Metal_CreateView(window.raw());
+        if view.is_null() {
+            return None;
+        }
+        let guard = MetalView(view);
+        let layer = sdl2::sys::SDL_Metal_GetLayer(view);
+        if layer.is_null() {
+            return None;
+        }
+        match gpu::Display::new(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer)) {
+            Ok(display) => Some((guard, display)),
+            Err(e) => {
+                eprintln!("Metal unavailable: {e}");
+                None
+            }
+        }
+    }
+}
+struct Frame {
+    data: Vec<u8>,
+    slot: usize,
+    pixels: Vec<u32>,
+    dirty: u32,
+    dims: u32,
+}
+fn drawable(window: &sdl2::video::Window) -> u32 {
+    let (w, h) = window.drawable_size();
+    (w.min(65535) << 16) | h.min(65535)
+}
 fn player(o: Options) -> Result<()> {
     let sdl = sdl2::init()?;
     let video = sdl.video()?;
-    let window = video
+    let mut window = video
         .window("Saturn AOT · Opening disc", 960, 720)
         .position_centered()
         .resizable()
         .allow_highdpi()
         .build()
         .map_err(|e| e.to_string())?;
-    let mut canvas = window.into_canvas().build().map_err(|e| e.to_string())?;
-    let textures = canvas.texture_creator();
+    #[cfg(target_os = "macos")]
+    let (_view, mut gpu) = match metal(&window) {
+        Some((view, display)) => (Some(view), Some(display)),
+        None => (None, None),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut gpu: Option<gpu::Display> = None;
+    let accelerated = gpu.is_some();
+    let mut canvas = if accelerated {
+        None
+    } else {
+        Some(
+            window
+                .clone()
+                .into_canvas()
+                .build()
+                .map_err(|e| e.to_string())?,
+        )
+    };
+    let textures = canvas.as_ref().map(|c| c.texture_creator());
     let mut texture = textures
-        .create_texture_streaming(PixelFormatEnum::RGBA32, 704, 512)
+        .as_ref()
+        .map(|t| t.create_texture_streaming(PixelFormatEnum::RGBA32, 704, 512))
+        .transpose()
         .map_err(|e| e.to_string())?;
+    let size = Arc::new(AtomicU32::new(drawable(&window)));
+    let extent = size.clone();
     let audio = sdl.audio()?.open_queue::<i16, _>(
         None,
         &AudioSpecDesired {
@@ -262,23 +332,63 @@ fn player(o: Options) -> Result<()> {
     let controls = Arc::new(Controls::default());
     let keys = controls.clone();
     let (offer, free) = sync_channel(3);
-    let (submit, video_in) = sync_channel::<(Vec<u8>, Vec<u32>, u32)>(2);
+    let (submit, video_in) = sync_channel::<Frame>(2);
     let (output, ready) = sync_channel(2);
     // SDL already queues several fields. Wait for the UI to accept
     // each packet before sampling input and submitting the next picture.
     let (sound, samples) = sync_channel(0);
     let (done, result) = channel();
-    for _ in 0..3 {
+    for slot in 0..3 {
         offer
-            .send((vec![0; VIDEO_SIZE], vec![0; PIXELS], 0u32))
-            .unwrap()
+            .send(Frame {
+                data: vec![0; VIDEO_SIZE],
+                pixels: vec![0; if accelerated { 0 } else { PIXELS }],
+                slot,
+                dirty: 0,
+                dims: 0,
+            })
+            .unwrap();
     }
     let render = thread::spawn(move || {
-        for (data, mut pixels, _) in video_in {
-            let dims = draw(&data, &mut pixels);
-            if output.send((data, pixels, dims)).is_err() {
+        let mut clock = Presentation::default();
+        let mut presented = 0;
+        let mut composed = 0;
+        let mut received = 0u64;
+        for mut frame in video_in {
+            received += 1;
+            if let Some(g) = gpu.as_mut() {
+                let wh = extent.load(Relaxed);
+                match g.present(
+                    &frame.data,
+                    frame.dirty,
+                    wh >> 16,
+                    wh & 65535,
+                    gpu::Timing::Deadline(clock.next),
+                ) {
+                    Ok(Some(shader)) => {
+                        presented += 1;
+                        composed += u32::from(shader);
+                        if presented >= BUFFERED_FIELDS {
+                            clock.submitted(Instant::now())
+                        }
+                        frame.dims = 1;
+                    }
+                    Ok(None) => frame.dims = 0,
+                    Err(e) => {
+                        let _ = output.send(Err(e));
+                        break;
+                    }
+                }
+            } else {
+                frame.dims = draw(&frame.data, &mut frame.pixels);
+            }
+            if output.send(Ok(frame)).is_err() {
                 break;
             }
+        }
+        if let Some(gpu) = gpu {
+            let stats = gpu.stats;
+            println!("Metal: {composed} GPU fields / {presented} submissions / {received} snapshots · {} occluded, {} timed out, {} outdated",stats.occluded,stats.timeout,stats.resized);
         }
     });
     let automated = o.frames != 0;
@@ -300,7 +410,7 @@ fn player(o: Options) -> Result<()> {
                     &mut pcm,
                 )?;
                 if let Ok(mut buffer) = free.try_recv() {
-                    snapshot(&mut buffer.0);
+                    buffer.dirty = publish(buffer.slot, &mut buffer.data);
                     if submit.send(buffer).is_err() {
                         break;
                     }
@@ -361,12 +471,12 @@ fn player(o: Options) -> Result<()> {
                         ..
                     } => {
                         use sdl2::video::FullscreenType;
-                        let next = if canvas.window().fullscreen_state() == FullscreenType::Off {
+                        let next = if window.fullscreen_state() == FullscreenType::Off {
                             FullscreenType::Desktop
                         } else {
                             FullscreenType::Off
                         };
-                        canvas.window_mut().set_fullscreen(next)?;
+                        window.set_fullscreen(next)?;
                     }
                     Event::KeyDown {
                         scancode: Some(key),
@@ -412,6 +522,9 @@ fn player(o: Options) -> Result<()> {
                     playing = true
                 }
             }
+            if accelerated {
+                size.store(drawable(&window), Relaxed);
+            }
             let now = Instant::now();
             if let Some(buffer) = presentation
                 .due(now)
@@ -421,31 +534,38 @@ fn player(o: Options) -> Result<()> {
                 // Publish the first pictures while filling the audio queue.
                 // Starting the clock on picture one can exhaust all three
                 // snapshot buffers before playback reaches steady state.
-                if total + 1 >= BUFFERED_FIELDS {
-                    presentation.submitted(now);
+                let buffer = buffer?;
+                if buffer.dims == 0 {
+                    let _ = offer.send(buffer);
+                    continue;
                 }
-                let dims = buffer.2;
-                let (w, h) = (dims >> 16, dims & 65535);
-                let rect = Rect::new(0, 0, w, h);
-                let bytes = rgba(&buffer.1[..(w * h) as usize]);
-                texture
-                    .update(rect, bytes, w as usize * 4)
-                    .map_err(|e| e.to_string())?;
-                let (a, b) = canvas.output_size()?;
-                let width = a.min(b * 4 / 3);
-                let height = b.min(a * 3 / 4);
-                canvas.clear();
-                canvas.copy(
-                    &texture,
-                    rect,
-                    Rect::new(
-                        ((a - width) / 2) as i32,
-                        ((b - height) / 2) as i32,
-                        width,
-                        height,
-                    ),
-                )?;
-                canvas.present();
+                if let (Some(canvas), Some(texture)) = (canvas.as_mut(), texture.as_mut()) {
+                    if total + 1 >= BUFFERED_FIELDS {
+                        presentation.submitted(now);
+                    }
+                    let dims = buffer.dims;
+                    let (w, h) = (dims >> 16, dims & 65535);
+                    let rect = Rect::new(0, 0, w, h);
+                    let bytes = rgba(&buffer.pixels[..(w * h) as usize]);
+                    texture
+                        .update(rect, bytes, w as usize * 4)
+                        .map_err(|e| e.to_string())?;
+                    let (a, b) = canvas.output_size()?;
+                    let width = a.min(b * 4 / 3);
+                    let height = b.min(a * 3 / 4);
+                    canvas.clear();
+                    canvas.copy(
+                        texture,
+                        rect,
+                        Rect::new(
+                            ((a - width) / 2) as i32,
+                            ((b - height) / 2) as i32,
+                            width,
+                            height,
+                        ),
+                    )?;
+                    canvas.present();
+                }
                 let _ = offer.send(buffer);
                 count += 1;
                 total += 1;
@@ -458,8 +578,7 @@ fn player(o: Options) -> Result<()> {
                     30 | 31 => format!("{count} FPS · Enter to start · Space to pause"),
                     _ => "Analyzing disc".into(),
                 };
-                canvas
-                    .window_mut()
+                window
                     .set_title(&format!("Saturn AOT · {label}"))
                     .map_err(|e| e.to_string())?;
                 count = 0;

@@ -17,6 +17,11 @@ pub struct Code {
     len: usize,
     entries: Vec<*const u8>,
 }
+// SAFETY: load publishes a read-only executable mapping and immutable
+// entry table. All mutable state belongs to the calling Machine. The last
+// Arc unmaps the code only after both execution threads are done.
+unsafe impl Send for Code {}
+unsafe impl Sync for Code {}
 impl std::ops::Drop for Code {
     fn drop(&mut self) {
         unsafe {

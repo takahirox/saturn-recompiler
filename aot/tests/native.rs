@@ -126,6 +126,42 @@ fn fixtures() {
             }
             close().unwrap();
         }
+        if name == "pad-signal" {
+            let mut reference = Vec::new();
+            for parallel in [false, true] {
+                assert!(unsafe { open(File::open(&path).unwrap(), &[], &temp, false) }.unwrap());
+                if parallel {
+                    parallel_audio().unwrap();
+                }
+                let mut slots = vec![vec![0; VIDEO_SIZE]; 3];
+                let mut full = vec![0; VIDEO_SIZE];
+                let mut pcm = [0; SAMPLES];
+                for f in 0..48 {
+                    assert_eq!(
+                        field(f, if (f / 4) % 2 == 0 { 0 } else { 2048 }, &mut pcm),
+                        0
+                    );
+                    assert!(parallel_audio().is_err());
+                    let state = (stat(1), stat(2), stat(192), stat(193), stat(194), pcm);
+                    if parallel {
+                        assert_eq!(reference[f as usize], state)
+                    } else {
+                        reference.push(state);
+                    }
+                    if f % 5 == 0 {
+                        continue;
+                    }
+                    let slot = [0, 2, 0, 1, 1, 2][f as usize % 6];
+                    let data = &mut slots[slot];
+                    publish(slot, data);
+                    snapshot(&mut full);
+                    assert!(
+                        data[..0x80000] == full[..0x80000] && data[0x100000..] == full[0x100000..]
+                    );
+                }
+                close().unwrap();
+            }
+        }
         if name == "branch" {
             let cached = fs::read_dir(temp.join("arm64"))
                 .unwrap()

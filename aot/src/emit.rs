@@ -34,8 +34,7 @@ const HIGH_WRITE: u32 = HIGH_READ + 3;
 const SOUND_READ: u32 = HIGH_WRITE + 3;
 const SOUND_WRITE: u32 = SOUND_READ + 3;
 const RUN: u32 = SOUND_WRITE + 3;
-const INTERLEAVED_CYCLES: i32 = 106;
-const SOUND_CYCLES: i32 = 716;
+use crate::timing::*;
 
 fn mem(r: u32) -> MemArg {
     MemArg {
@@ -524,21 +523,21 @@ fn schedule(effects: u32) -> Function {
     w!(f;{Loop(BlockType::Empty)}
        {LocalGet(line)} {LocalSet(event)}
        (10) {Call(STAT)} {If(BlockType::Empty)}
-          (16) {LocalSet(remaining)} (INTERLEAVED_CYCLES) {LocalSet(budget)}
+          (DUAL.0) {LocalSet(remaining)} (INTERLEAVED_CYCLES) {LocalSet(budget)}
        Else
-          (1) {LocalSet(remaining)} (1700) {LocalSet(budget)}
+          (SOLO.0) {LocalSet(remaining)} (SOLO.1) {LocalSet(budget)}
        End
        {Loop(BlockType::Empty)});
     run(&mut f, 0, None);
     run(&mut f, 1, None);
-    w!(f;(263) {LocalSet(event)}
+    w!(f;(LINES as i32) {LocalSet(event)}
        {LocalGet(remaining)} (1) I32Sub {LocalTee(remaining)} {BrIf(0)} End);
     run(&mut f, 2, Some(SOUND_CYCLES));
     w!(f;{Call(FX_PTR)} {LocalTee(ptr)} {If(BlockType::Empty)}
         {LocalGet(ptr)} {Call(effects)} {Call(FINISH_FX)} End);
-    run(&mut f, 3, Some(850));
+    run(&mut f, 3, Some(DSP_CYCLES));
     w!(f;(0) {Call(STAT)} {BrIf(1)}
-       {LocalGet(line)} (1) I32Add {LocalTee(line)} (263) I32LtU {BrIf(0)}
+       {LocalGet(line)} (1) I32Add {LocalTee(line)} (LINES as i32) I32LtU {BrIf(0)}
        End End);
     f
 }

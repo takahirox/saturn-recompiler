@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 import os
 
 class Local(SimpleHTTPRequestHandler):
-    allowed = {'index.html','app.css','app.mjs','worker.mjs','sound.mjs','transport.mjs','engine.mjs','render.mjs','gpu.mjs','orbit_aot.wasm','storage.mjs','controls.mjs','mark.svg','app.webmanifest','isolate.js','THIRD-PARTY.txt'}
+    allowed = {'index.html','app.css','app.mjs','worker.mjs','sound.mjs','transport.mjs','engine.mjs','render.mjs','gpu.mjs','saturn.wgsl','orbit_aot.wasm','storage.mjs','controls.mjs','mark.svg','app.webmanifest','isolate.js','THIRD-PARTY.txt'}
     def send_head(self):
         path=urlsplit(self.path).path
         name='index.html' if path=='/' else path[1:]

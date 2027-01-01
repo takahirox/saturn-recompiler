@@ -15,7 +15,7 @@ mkdir -p build/android dist
 dir=$(mktemp -d build/android/apk.XXXXXX)
 mkdir -p "$dir/classes" "$dir/lib/arm64-v8a" "$dir/assets"
 cp aot/target/aarch64-linux-android/release/liborbit_aot.so "$dir/lib/arm64-v8a/"
-"$ndk/toolchains/llvm/prebuilt/$host/bin/aarch64-linux-android28-clang" -Wall -Werror -Oz -shared -fPIC -Wl,-z,max-page-size=16384 -Wl,--no-undefined "$src/bridge.c" -L"$dir/lib/arm64-v8a" -lorbit_aot -o "$dir/lib/arm64-v8a/liborbit_bridge.so"
+"$ndk/toolchains/llvm/prebuilt/$host/bin/aarch64-linux-android28-clang" -Wall -Werror -Oz -shared -fPIC -Wl,-z,max-page-size=16384 -Wl,--no-undefined "$src/bridge.c" -L"$dir/lib/arm64-v8a" -lorbit_aot -landroid -o "$dir/lib/arm64-v8a/liborbit_bridge.so"
 python3 aot/package.py android > "$dir/assets/THIRD-PARTY.txt"
 javac -encoding UTF-8 --release 11 -classpath "$platform" -d "$dir/classes" "$src"/*.java
 "$bt/d8" --min-api 28 --lib "$platform" --output "$dir" "$dir"/classes/io/github/takahirox/recompiler/*.class

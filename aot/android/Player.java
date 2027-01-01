@@ -20,10 +20,22 @@ public final class Player extends Activity {
     static final int MINT=0xff76edd1, INK=0xff0b1421, MUTED=0xffadbed0;
     final Handler ui=new Handler(Looper.getMainLooper());
     Uri disc,bios;
+    boolean parallelAudio;
     FrameLayout root;
     TextView note;
     Controls controls;
     SurfaceView screen;
+    static final class SurfaceState implements SurfaceHolder.Callback {
+        int generation,width,height;
+        public synchronized void surfaceCreated(SurfaceHolder holder){generation++;}
+        public synchronized void surfaceChanged(SurfaceHolder holder,int format,int w,int h){width=w;height=h;}
+        public synchronized void surfaceDestroyed(SurfaceHolder holder){width=height=0;}
+        synchronized int show(Surface surface,ByteBuffer data,int dirty,long due){
+            if(width==0||height==0||!surface.isValid())return 0;
+            return Core.present(surface,generation,width,height,data,dirty,due==0?-1:System.nanoTime()-due);
+        }
+    }
+    SurfaceState target;
     Button pause;
     volatile boolean paused,stop;
     Thread cpu;
@@ -79,6 +91,12 @@ public final class Player extends Activity {
         }));
         row(body,button("Open disc",true,v->pick(2)));
         if(disc!=null)row(body,button("Play last selection",false,v->start()));
+        CheckBox audio=new CheckBox(this);
+        audio.setText("Parallel audio (experimental)");
+        audio.setChecked(parallelAudio);
+        audio.setOnCheckedChangeListener((box,on)->parallelAudio=on);
+        row(body,audio);
+        body.addView(label("Leave off if sound stutters or gameplay slows down.",13,MUTED));
         body.addView(label("CHD, ISO or a single raw data track. Use your own 512 KiB BIOS for retail discs.",14,MUTED));
         body.addView(label("Turn the phone sideways for a larger view. Use touch controls or a connected keyboard.",14,MUTED));
         scroll.addView(body);
@@ -107,8 +125,8 @@ public final class Player extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         paused=stop=false;
         Core.cancel(false);
-        // Keep the Surface at the guest resolution. The system compositor
-        // scales just the game rectangle and keeps controls on a separate layer.
+        // Vulkan scales the guest texture into the 4:3 surface. Android
+        // keeps controls on a separate layer.
         screen=new SurfaceView(this){
             @Override protected void onMeasure(int wSpec,int hSpec){
                 int w=MeasureSpec.getSize(wSpec),h=MeasureSpec.getSize(hSpec);
@@ -117,9 +135,11 @@ public final class Player extends Activity {
                 setMeasuredDimension(width,width*3/4);
             }
         };
-        // The software rasterizer already produces four-byte RGBA pixels.
+        // Both Vulkan and the bitmap fallback accept an RGBA surface.
         screen.getHolder().setFormat(PixelFormat.RGBA_8888);
-        screen.getHolder().setFixedSize(320,224);
+
+        target=new SurfaceState();
+        screen.getHolder().addCallback(target);
         root.addView(screen,screenLayout());
         controls=new Controls(this);root.addView(controls);
         LinearLayout bar=new LinearLayout(this);
@@ -172,18 +192,26 @@ public final class Player extends Activity {
     }
     // A full queue drops an unsubmitted picture. The CPU never waits for
     // the GPU or writes into a snapshot currently being rasterized.
+    static final class Frame {
+        final int slot;
+        final ByteBuffer data=Core.buffer(Core.VIDEO);
+        int dirty;
+        long due;
+        Frame(int slot){this.slot=slot;}
+    }
     final class Display implements Runnable {
-        final ArrayBlockingQueue<ByteBuffer> free=new ArrayBlockingQueue<>(3), frames=new ArrayBlockingQueue<>(3);
+        final ArrayBlockingQueue<Frame> free=new ArrayBlockingQueue<>(3), frames=new ArrayBlockingQueue<>(3);
         final AtomicInteger drawn=new AtomicInteger();
         volatile boolean ended;
         volatile String failure;
-        Display(){for(int i=0;i<3;i++)free.add(Core.buffer(Core.VIDEO));}
-        void submit(){
-            ByteBuffer v=free.poll();
-            if(v!=null){Core.snapshot(v);frames.add(v);}
+        Display(){for(int i=0;i<3;i++)free.add(new Frame(i));}
+        void submit(long due){
+            Frame v=free.poll();
+            if(v!=null){v.due=due;v.dirty=Core.snapshot(v.data,v.slot);frames.add(v);}
         }
         // A resize or surface replacement can invalidate a locked buffer
         // before the compositor accepts it. Only retry failed submissions.
+        volatile String renderer="Starting";
         int rejected;
         boolean post(SurfaceHolder holder,Canvas canvas){
             try{
@@ -196,16 +224,38 @@ public final class Player extends Activity {
             }
         }
         public void run(){
-            ByteBuffer pixels=Core.buffer(Core.PIXELS);
+            boolean vulkan=true;
+            int pending=-1;
+            ByteBuffer pixels=null;
             Bitmap bitmap=null;
             SurfaceView view=screen;
             SurfaceHolder holder=view.getHolder();
             Paint paint=new Paint(Paint.FILTER_BITMAP_FLAG);
             try{
                 while(!ended){
-                    ByteBuffer data=frames.take();
+                    Frame frame=frames.take();
+                    ByteBuffer data=frame.data;
+                    pending|=frame.dirty;
+                    Surface surface=holder.getSurface();
+                    if(!surface.isValid()){free.add(frame);continue;}
+                    if(vulkan){
+                        int shown=target.show(surface,data,pending,frame.due);
+                        if(shown>=0){
+                            if(shown>0){
+                                renderer=shown==2?"Vulkan":"Vulkan · CPU";
+                                pending=0;
+                                drawn.incrementAndGet();
+                            }
+                            free.add(frame);
+                            continue;
+                        }
+                        vulkan=false;
+                        Log.w("SaturnVideo","Vulkan unavailable, using software composition");
+                        pixels=Core.buffer(Core.PIXELS);
+                    }
+                    renderer="CPU";
                     int size=Core.draw(data,pixels);
-                    free.add(data);
+                    free.add(frame);
                     int w=size>>>16,h=size&65535;
                     if(w==0||h==0||!holder.getSurface().isValid())continue;
                     if(bitmap==null||bitmap.getWidth()!=w||bitmap.getHeight()!=h){
@@ -227,6 +277,7 @@ public final class Player extends Activity {
                 }
             }catch(InterruptedException finished){Thread.currentThread().interrupt();}
             catch(RuntimeException e){failure="Display failed · "+e.getClass().getSimpleName();}
+            finally{Core.detach();}
         }
     }
     ParcelFileDescriptor local(Uri uri)throws IOException{
@@ -242,6 +293,7 @@ public final class Player extends Activity {
             try(ParcelFileDescriptor d=local(disc);ParcelFileDescriptor b=bios==null?null:local(bios)){
                 String reason=Core.open(d.getFd(),b==null?-1:b.getFd(),getNoBackupFilesDir().getAbsolutePath(),false);
                 if(reason!=null)throw new IOException(reason);
+                if(parallelAudio&&!Core.parallelAudio())throw new IOException("Cannot start audio worker");
             }
             int min=AudioTrack.getMinBufferSize(44100,AudioFormat.CHANNEL_OUT_STEREO,AudioFormat.ENCODING_PCM_16BIT);
             track=new AudioTrack.Builder().setAudioAttributes(new AudioAttributes.Builder()
@@ -283,7 +335,7 @@ public final class Player extends Activity {
                 int input=controls.sample();pad|=input;
                 int code=Core.field(f++,input,pcm);
                 if(code!=0)throw new IOException(String.format("Stopped %d · PC %08x / %08x",code,Core.stat(1),Core.stat(2)));
-                display.submit();
+                display.submit(deadline);
                 pcm.rewind();
                 if(debug)for(int i=0;i<Core.PCM;i+=2)peak=Math.max(peak,Math.abs((int)pcm.getShort(i)));
                 while(pcm.hasRemaining()&&!stop){
@@ -294,7 +346,7 @@ public final class Player extends Activity {
                 long now=System.nanoTime();
                 if(now-last>=1000000000){
                     int fps=Math.round(display.drawn.getAndSet(0)*1e9f/(now-last));
-                    String info=fps+" FPS · "+(Core.stage()==31?"Cached":"ARM64");
+                    String info=fps+" FPS · "+display.renderer+(Core.stage()==31?" · Cached":"");
                     ui.post(()->note.setText(info));
                     if(debug)Log.i("SaturnTest",info+" fields="+f+" peak="+peak+" pad="+pad+" played="+track.getPlaybackHeadPosition()+" underruns="+track.getUnderrunCount()+" soundFault="+Core.stat(193));
                     last=now;pad=peak=0;

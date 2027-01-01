@@ -9,7 +9,9 @@ pub struct Port {
     pub width: u32,
     pub worker: bool,
     pub blocks: usize,
-    events: Vec<[u32; 4]>,
+    pub(crate) events: Vec<[u32; 4]>,
+    #[cfg(all(target_arch = "aarch64", unix))]
+    pub(crate) native: Option<crate::native::audio::Sound>,
     count: usize,
     cursor: usize,
     pub cd: Option<[[i16; 2]; 3]>,
@@ -30,10 +32,10 @@ pub(crate) const RUNNING: u32 = 7;
 
 // Batch header codes shared with transport.mjs and sound.mjs.
 const CAP: usize = 1024;
-const ASYNC: u32 = 0;
-const READ: u32 = 1;
+pub(crate) const ASYNC: u32 = 0;
+pub(crate) const READ: u32 = 1;
 const IRQ: u32 = 2;
-const END: u32 = 3;
+pub(crate) const END: u32 = 3;
 
 #[cfg(target_arch = "wasm32")]
 fn publish(kind: u32, end: u32, n: usize) -> u32 {
@@ -51,6 +53,10 @@ fn publish(_: u32, _: u32, _: usize) -> u32 {
 impl Port {
     fn send(&mut self, kind: u32, end: u32) -> u32 {
         let n = std::mem::take(&mut self.count);
+        #[cfg(all(target_arch = "aarch64", unix))]
+        if let Some(bridge) = &mut self.native {
+            return bridge.publish(kind, end, &self.events[..n]);
+        }
         publish(kind, end, n)
     }
     fn push(&mut self, line: u32, kind: u32, words: [u32; 3]) {

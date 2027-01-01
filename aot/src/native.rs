@@ -1,6 +1,8 @@
 //! Native execution on the calling CPU thread. Only complete video snapshots
 //! and PCM leave that thread. The render thread keeps its own field history.
-use crate::{arm64::Code, *};
+use crate::{arm64::Code, timing::*, *};
+use std::sync::Arc;
+pub(crate) mod audio;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::{
@@ -19,9 +21,11 @@ static CANCEL: AtomicBool = AtomicBool::new(false);
 static STAGE: AtomicU32 = AtomicU32::new(0);
 type Result<T> = std::result::Result<T, &'static str>;
 struct Session {
-    code: Code,
+    code: Arc<Code>,
+    started: bool,
     save: PathBuf,
     revision: u32,
+    pages: PendingPages,
 }
 thread_local! {
     static SESSION:RefCell<Option<Session>>=const{RefCell::new(None)};
@@ -45,19 +49,19 @@ fn advance(code: &Code, f: u32, pad: u32) {
                 unsafe { code.run(m, false) }
             }
         };
-        for y in 0..263 {
-            let (steps, budget) = if m.slave { (16, 106) } else { (1, 1700) };
+        for y in 0..LINES {
+            let (steps, budget) = if m.slave { DUAL } else { SOLO };
             for j in 0..steps {
-                let line = if j == 0 { y } else { 263 };
+                let line = if j == 0 { y } else { LINES };
                 run(m, 0, budget, line);
                 run(m, 1, budget, line);
             }
-            run(m, 2, 716, y);
+            run(m, 2, SOUND_CYCLES, y);
             if m.audio.fx.pending {
                 unsafe { code.run(m, true) };
                 m.finish_fx()
             }
-            run(m, 3, 850, y);
+            run(m, 3, DSP_CYCLES, y);
             if m.error != 0 {
                 break;
             }
@@ -208,9 +212,11 @@ fn compile(mut file: File, rom: &[u8], dir: &Path, inspect: bool) -> Result<bool
             }
             SESSION.with_borrow_mut(|s| {
                 *s = Some(Session {
-                    code,
+                    code: Arc::new(code),
+                    started: false,
                     save,
                     revision: stat(226),
+                    pages: PendingPages::default(),
                 })
             });
             return Ok(hit);
@@ -253,14 +259,73 @@ pub fn close() -> Result<()> {
     finish_loader();
     result
 }
+/// The audio CPU must start at reset. Never split an active machine.
+pub fn parallel_audio() -> Result<()> {
+    SESSION.with_borrow(|s| {
+        let s = s.as_ref().ok_or("No running machine")?;
+        if s.started || with(|m| m.port.width != 0) {
+            return Err("Audio already started");
+        }
+        audio::Sound::start(s.code.clone())
+    })
+}
 pub fn field(f: u32, pad: u32, pcm: &mut [i16]) -> u32 {
-    SESSION.with_borrow(|s| advance(&s.as_ref().unwrap().code, f, pad));
+    SESSION.with_borrow_mut(|s| {
+        let session = s.as_mut().unwrap();
+        session.started = true;
+        advance(&session.code, f, pad);
+    });
+    if with(|m| m.port.width != 0 && m.error == 0) {
+        audio::Sound::finish();
+    }
     with(|m| {
         let n = pcm.len().min(m.audio.pcm.len());
         pcm[..n].copy_from_slice(&m.audio.pcm[..n]);
         pcm[n..].fill(0);
         m.error
     })
+}
+// Each persistent video slot can be multiple fields behind. Changes must
+// survive both dropped publications and out-of-order slot reuse.
+#[derive(Clone, Copy)]
+struct PendingPages([(u32, u32); 3]);
+impl Default for PendingPages {
+    fn default() -> Self {
+        Self([(u32::MAX, u32::MAX); 3])
+    }
+}
+impl PendingPages {
+    fn take(&mut self, slot: usize, plot: u32, bg: u32) -> (u32, u32) {
+        for p in &mut self.0 {
+            p.0 |= plot;
+            p.1 |= bg;
+        }
+        std::mem::take(&mut self.0[slot])
+    }
+}
+/// Always pair a given slot index with the same retained, unmodified buffer.
+/// The returned mask describes changes since the preceding publication.
+pub fn publish(slot: usize, out: &mut [u8]) -> u32 {
+    if slot >= 3 || out.len() != VIDEO_SIZE {
+        return 0;
+    }
+    let bg = take_bg_dirty();
+    let plot = take_plot_dirty();
+    let pages = SESSION.with_borrow_mut(|s| s.as_mut().unwrap().pages.take(slot, plot, bg));
+    with(|m| m.publish(out, pages.0, pages.1));
+    bg
+}
+#[test]
+fn dirty_pages_survive_skips_and_reuse() {
+    let mut p = PendingPages::default();
+    for i in [1, 0, 2] {
+        assert_eq!(p.take(i, 0, 0), (u32::MAX, u32::MAX));
+    }
+    assert_eq!(p.take(1, 4, 8), (4, 8));
+    assert_eq!(p.take(1, 2, 128), (2, 128));
+    assert_eq!(p.take(0, 1, 0), (7, 136));
+    assert_eq!(p.take(2, 0, 0), (7, 136));
+    assert_eq!(p.take(1, 0, 0), (1, 0));
 }
 pub fn snapshot(out: &mut [u8]) {
     with(|m| {
@@ -274,3 +339,4 @@ pub fn draw(data: &[u8], out: &mut [u32]) -> u32 {
 
 #[cfg(target_os = "android")]
 mod android;
+pub mod gpu;
