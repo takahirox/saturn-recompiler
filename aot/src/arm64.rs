@@ -2,6 +2,7 @@
 //! Input is the internal module, never executable bytes from a media file.
 //! x19 is the base of one bounded register file. Offsets are 32-bit values.
 //! x0..x11 hold the expression stack, x21..x26 the first six locals.
+use crate::Machine;
 use std::{arch::naked_asm, ptr};
 use wasmparser::{BinaryReader, FunctionBody, Operator::*};
 
@@ -30,6 +31,7 @@ unsafe extern "C" fn orbit_slice(
     table: *const *const u8,
     fx: *const u8,
     count: usize,
+    machine: *mut Machine,
 ) {
     naked_asm!(
         r#"
@@ -41,15 +43,17 @@ unsafe extern "C" fn orbit_slice(
     stp x25,x26,[sp,#64]
     stp x27,x28,[sp,#80]
     str x4,[sp,#336]
+    str x5,[sp,#344]
     mov x19,x0
     mov x20,x1
     mov x28,x2
     cbz x3, 2f
-    adr x27, 3f
-    br x3
-4:
-    str w0,[x19,#88]
+    adr x27, 5f
+    blr x3
+5:
+    b 3f
 2:
+    ldr x0,[sp,#344]
     ldr x8,[x20,#16]
     blr x8
     tbnz w0,#31,3f
@@ -57,8 +61,11 @@ unsafe extern "C" fn orbit_slice(
     cmp x0,x8
     b.hs 3f
     ldr x8,[x28,w0,uxtw #3]
-    adr x27,4b
-    br x8
+    adr x27,4f
+    blr x8
+4:
+    str w0,[x19,#88]
+    b 2b
 3:
     ldp x19,x20,[sp,#16]
     ldp x21,x22,[sp,#32]
@@ -76,36 +83,51 @@ extern "C" {
     #[cfg(not(target_os = "macos"))]
     fn __clear_cache(start: *mut u8, end: *mut u8);
 }
-extern "C" fn read(a: u32, s: u32) -> u32 {
-    crate::read(a, s)
+extern "C" fn read(a: u32, s: u32, m: &mut Machine) -> u32 {
+    m.read(a, s)
 }
-extern "C" fn write(a: u32, v: u32, s: u32) {
-    crate::write(a, v, s)
+extern "C" fn write(a: u32, v: u32, s: u32, m: &mut Machine) {
+    m.write(a, v, s)
 }
-extern "C" fn link() -> i32 {
-    crate::link(0)
+extern "C" fn link(m: &mut Machine) -> i32 {
+    m.link()
 }
-extern "C" fn div(_: u32, n: u32, v: u32) {
-    crate::div1(0, n as usize, v)
+extern "C" fn div(_: u32, n: u32, v: u32, m: &mut Machine) {
+    crate::div1_on(m, n as usize, v)
 }
-extern "C" fn mac(_: u32, a: u32, b: u32, s: u32) {
-    crate::mac(0, a as usize, b as usize, s)
+extern "C" fn mac(_: u32, a: u32, b: u32, s: u32, m: &mut Machine) {
+    crate::mac_on(m, a as usize, b as usize, s)
 }
-extern "C" fn trap(_: u32, pc: u32, n: u32) -> u32 {
-    crate::trap(0, pc, n)
+extern "C" fn trap(_: u32, pc: u32, n: u32, m: &mut Machine) -> u32 {
+    m.trap(pc, n)
 }
-extern "C" fn mread(a: u32, s: u32) -> u32 {
-    crate::mread(a, s)
+extern "C" fn mread(a: u32, s: u32, m: &mut Machine) -> u32 {
+    crate::mread_on(m, a, s)
 }
-extern "C" fn mwrite(a: u32, v: u32, s: u32) {
-    crate::mwrite(a, v, s)
+extern "C" fn mwrite(a: u32, v: u32, s: u32, m: &mut Machine) {
+    crate::mwrite_on(m, a, v, s)
 }
 extern "C" fn cc(sr: u32, a: u32, b: u32, r: u32, i: u32) -> u32 {
     crate::cc(sr, a, b, r, i)
 }
-extern "C" fn bad(pc: u32) -> u32 {
-    crate::bad68(pc)
+extern "C" fn bad(pc: u32, m: &mut Machine) -> u32 {
+    crate::bad68_on(m, pc)
 }
+// The last argument to a stateful import is the current machine.
+// The stack offset in orbit_slice is part of the native cache ABI.
+const MACHINE_SLOT: u32 = 344 / 8;
+const IMPORTS: [*const (); 10] = [
+    read as *const (),
+    write as _,
+    link as _,
+    div as _,
+    mac as _,
+    trap as _,
+    mread as _,
+    mwrite as _,
+    cc as _,
+    bad as _,
+];
 impl Code {
     // The cache stores byte offsets followed by position-independent code.
     // There are no process pointers in the image.
@@ -177,23 +199,21 @@ impl Code {
             Ok(Self { rx, len, entries })
         }
     }
-    // Called only with the live pointer returned by prepare or effect_ptr.
-    pub(super) unsafe fn run(&self, regs: usize, fx: bool) {
-        let imports = [
-            read as *const (),
-            write as _,
-            link as _,
-            div as _,
-            mac as _,
-            trap as _,
-            mread as _,
-            mwrite as _,
-            cc as _,
-            bad as _,
-        ];
+    // The caller must have prepared this CPU or a pending effect batch.
+    pub(super) unsafe fn run(&self, m: &mut Machine, fx: bool) {
+        // Both pointers are borrowed only for this synchronous slice.
+        // Guest register access and Rust callbacks never overlap.
+        let machine = ptr::from_mut(m);
+        let regs = if fx {
+            (*machine).audio.fx.cells.as_mut_ptr().cast::<u32>()
+        } else if (*machine).active == 3 {
+            (*machine).dsp.r.as_mut_ptr()
+        } else {
+            (*machine).cpus[(*machine).active].r.as_mut_ptr()
+        };
         orbit_slice(
-            regs,
-            imports.as_ptr().cast(),
+            regs as usize,
+            IMPORTS.as_ptr().cast(),
             self.entries.as_ptr(),
             if fx {
                 *self.entries.last().unwrap()
@@ -201,6 +221,7 @@ impl Code {
                 ptr::null()
             },
             self.entries.len() - 1,
+            machine,
         )
     }
 }
@@ -358,6 +379,11 @@ fn lower(out: &mut Vec<u32>, body: FunctionBody<'_>, cells: u32, fx: bool) -> Re
                     for r in 0..n {
                         out.push(mov(r, r + sp))
                     }
+                }
+                // Append the machine argument after moving the guest arguments.
+                // Only the 68000 condition-code helper is stateless.
+                if i != 8 {
+                    out.push(0xf9400000 | (MACHINE_SLOT << 10) | (31 << 5) | n);
                 }
                 out.push(0xf9400290 | i << 10);
                 out.push(0xd63f0200);

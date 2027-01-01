@@ -161,96 +161,99 @@ pub fn trap(_: u32, pc: u32, n: u32) -> u32 {
 }
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub fn div1(_: u32, n: usize, v: u32) {
-    with(|m| {
-        let r = &mut m.cpus[m.active].r;
-        let sr = r[16];
-        let x = r[n];
-        let y = x << 1 | sr & 1;
-        let bit = sr >> 9 & 1;
-        let sub = sr >> 8 & 1 == bit;
-        let (z, carry) = if sub {
-            y.overflowing_sub(v)
-        } else {
-            y.overflowing_add(v)
-        };
-        let q = (x >> 31) ^ (carry as u32) ^ bit;
-        r[n] = z;
-        r[16] = (sr & !257) | (q << 8) | ((q == bit) as u32)
-    })
+    with(|m| div1_on(m, n, v))
+}
+fn div1_on(m: &mut Machine, n: usize, v: u32) {
+    let r = &mut m.cpus[m.active].r;
+    let sr = r[16];
+    let x = r[n];
+    let y = x << 1 | sr & 1;
+    let bit = sr >> 9 & 1;
+    let sub = sr >> 8 & 1 == bit;
+    let (z, carry) = if sub {
+        y.overflowing_sub(v)
+    } else {
+        y.overflowing_add(v)
+    };
+    let q = (x >> 31) ^ (carry as u32) ^ bit;
+    r[n] = z;
+    r[16] = (sr & !257) | (q << 8) | ((q == bit) as u32)
 }
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub fn mac(_: u32, a: usize, b: usize, size: u32) {
-    with(|m| {
-        let idx = m.active;
-        let x = m.cpus[idx].r[a];
-        m.cpus[idx].r[a] = x.wrapping_add(size);
-        let y = m.cpus[idx].r[b];
-        m.cpus[idx].r[b] = y.wrapping_add(size);
-        let prod = m.read(x, size) as i32 as i64 * m.read(y, size) as i32 as i64;
-        let r = &mut m.cpus[idx].r;
-        if r[16] & 2 != 0 && size == 2 {
-            r[20] = (r[20] as i32 as i64 + prod).clamp(i32::MIN as i64, i32::MAX as i64) as u32;
-            return;
-        }
-        let mut z = ((r[19] as i64) << 32 | r[20] as i64).wrapping_add(prod);
-        if r[16] & 2 != 0 {
-            z = z.clamp(-(1 << 47), (1 << 47) - 1)
-        }
-        r[19] = (z >> 32) as u32;
-        r[20] = z as u32
-    })
+    with(|m| mac_on(m, a, b, size))
+}
+fn mac_on(m: &mut Machine, a: usize, b: usize, size: u32) {
+    let idx = m.active;
+    let x = m.cpus[idx].r[a];
+    m.cpus[idx].r[a] = x.wrapping_add(size);
+    let y = m.cpus[idx].r[b];
+    m.cpus[idx].r[b] = y.wrapping_add(size);
+    let prod = m.read(x, size) as i32 as i64 * m.read(y, size) as i32 as i64;
+    let r = &mut m.cpus[idx].r;
+    if r[16] & 2 != 0 && size == 2 {
+        r[20] = (r[20] as i32 as i64 + prod).clamp(i32::MIN as i64, i32::MAX as i64) as u32;
+        return;
+    }
+    let mut z = ((r[19] as i64) << 32 | r[20] as i64).wrapping_add(prod);
+    if r[16] & 2 != 0 {
+        z = z.clamp(-(1 << 47), (1 << 47) - 1)
+    }
+    r[19] = (z >> 32) as u32;
+    r[20] = z as u32
 }
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub fn prepare(cpu: usize, budget: i32, line: u32, field: u32) -> usize {
-    with(|m| {
-        if cpu == 2 {
-            if m.port.width != 0 {
-                m.publish_line(line);
-                return 0;
-            }
-            if m.port.worker {
-                m.consume(line);
-                // A driver fault can stop CPU2 before the producer receives
-                // its next status reply. Consume each queued CD packet once.
-                if !m.sound && m.port.cd.is_some() {
-                    m.audio_tick(line);
-                }
-            }
-        }
-        if m.error != 0 || cpu == 1 && !m.slave || cpu == 2 && !m.sound {
+    with(|m| prepare_on(m, cpu, budget, line, field))
+}
+fn prepare_on(m: &mut Machine, cpu: usize, budget: i32, line: u32, field: u32) -> usize {
+    if cpu == 2 {
+        if m.port.width != 0 {
+            m.publish_line(line);
             return 0;
         }
-        if cpu == 3 {
-            if !m.dsp.running {
-                return 0;
-            }
-            m.dsp.previous = m.active;
-            m.active = 3;
-            m.dsp.budget = budget;
-            return m.dsp.r.as_mut_ptr() as usize;
-        }
-        m.active = cpu;
-        if cpu == 0 && line == 0 {
-            m.audio.direct_peak = 0;
-            m.audio.starts = 0;
-            m.audio.pcm.clear()
-        }
-        if cpu == 2 || (cpu == 0 && line < 263 && !m.sound && m.drive.playing) {
-            if m.port.width != 0 {
-                m.send_cd(line, true);
-            } else {
-                m.audio_tick(line)
+        if m.port.worker {
+            m.consume(line);
+            // A driver fault can stop CPU2 before the producer receives
+            // its next status reply. Consume each queued CD packet once.
+            if !m.sound && m.port.cd.is_some() {
+                m.audio_tick(line);
             }
         }
-        if cpu < 2 && line < 263 {
-            m.line = line;
-            m.field = field;
-            m.event();
-            m.capture_irq();
+    }
+    if m.error != 0 || cpu == 1 && !m.slave || cpu == 2 && !m.sound {
+        return 0;
+    }
+    if cpu == 3 {
+        if !m.dsp.running {
+            return 0;
         }
-        m.grant_slice(budget, line);
-        m.cpus[cpu].r.as_mut_ptr() as usize
-    })
+        m.dsp.previous = m.active;
+        m.active = 3;
+        m.dsp.budget = budget;
+        return m.dsp.r.as_mut_ptr() as usize;
+    }
+    m.active = cpu;
+    if cpu == 0 && line == 0 {
+        m.audio.direct_peak = 0;
+        m.audio.starts = 0;
+        m.audio.pcm.clear()
+    }
+    if cpu == 2 || (cpu == 0 && line < 263 && !m.sound && m.drive.playing) {
+        if m.port.width != 0 {
+            m.send_cd(line, true);
+        } else {
+            m.audio_tick(line)
+        }
+    }
+    if cpu < 2 && line < 263 {
+        m.line = line;
+        m.field = field;
+        m.event();
+        m.capture_irq();
+    }
+    m.grant_slice(budget, line);
+    m.cpus[cpu].r.as_mut_ptr() as usize
 }
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub fn effect_ptr() -> usize {
@@ -340,53 +343,56 @@ pub fn input(pad: u32, trace: u32) {
 }
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub fn bad68(pc: u32) -> u32 {
-    with(|m| {
-        m.fault68 = 2;
-        m.sound = false;
-        m.cpus[2].budget = 0;
-        pc
-    })
+    with(|m| bad68_on(m, pc))
+}
+fn bad68_on(m: &mut Machine, pc: u32) -> u32 {
+    m.fault68 = 2;
+    m.sound = false;
+    m.cpus[2].budget = 0;
+    pc
 }
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub fn mread(addr: u32, s: u32) -> u32 {
-    with(|m| {
-        let a = addr & 0xffffff;
-        if a >= 0x101000 {
-            return 0;
-        }
-        let x = SOUND
-            + if a >= 0x100000 {
-                0x80000 + (a & 4095) as usize
-            } else {
-                (a & 0x7ffff) as usize
-            };
-        match s {
-            1 => m.ram[x] as u32,
-            2 => u16::from_be_bytes([m.ram[x], m.ram[x + 1]]) as u32,
-            _ => disc::be(&m.ram[x..]),
-        }
-    })
+    with(|m| mread_on(m, addr, s))
+}
+fn mread_on(m: &mut Machine, addr: u32, s: u32) -> u32 {
+    let a = addr & 0xffffff;
+    if a >= 0x101000 {
+        return 0;
+    }
+    let x = SOUND
+        + if a >= 0x100000 {
+            0x80000 + (a & 4095) as usize
+        } else {
+            (a & 0x7ffff) as usize
+        };
+    match s {
+        1 => m.ram[x] as u32,
+        2 => u16::from_be_bytes([m.ram[x], m.ram[x + 1]]) as u32,
+        _ => disc::be(&m.ram[x..]),
+    }
 }
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub fn mwrite(addr: u32, v: u32, s: u32) {
-    with(|m| {
-        let a = addr & 0xffffff;
-        if a >= 0x101000 {
-            return;
-        }
-        let x = SOUND
-            + if a >= 0x100000 {
-                0x80000 + (a & 4095) as usize
-            } else {
-                (a & 0x7ffff) as usize
-            };
-        if a >= 0x100000 {
-            m.scsp_write(x, v, s);
-            return;
-        }
-        let n = s as usize;
-        m.ram[x..x + n].copy_from_slice(&v.to_be_bytes()[4 - n..])
-    })
+    with(|m| mwrite_on(m, addr, v, s))
+}
+fn mwrite_on(m: &mut Machine, addr: u32, v: u32, s: u32) {
+    let a = addr & 0xffffff;
+    if a >= 0x101000 {
+        return;
+    }
+    let x = SOUND
+        + if a >= 0x100000 {
+            0x80000 + (a & 4095) as usize
+        } else {
+            (a & 0x7ffff) as usize
+        };
+    if a >= 0x100000 {
+        m.scsp_write(x, v, s);
+        return;
+    }
+    let n = s as usize;
+    m.ram[x..x + n].copy_from_slice(&v.to_be_bytes()[4 - n..])
 }
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub fn cc(sr: u32, a: u32, b: u32, r: u32, info: u32) -> u32 {

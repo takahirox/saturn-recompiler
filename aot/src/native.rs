@@ -38,30 +38,31 @@ pub fn stage() -> u32 {
 
 fn advance(code: &Code, f: u32, pad: u32) {
     input(pad, 0);
-    let run = |cpu, budget, line| {
-        let p = prepare(cpu, budget, line, f);
-        if p != 0 {
-            unsafe { code.run(p, false) }
+    with(|m| {
+        let run = |m: &mut Machine, cpu, budget, line| {
+            let p = prepare_on(m, cpu, budget, line, f);
+            if p != 0 {
+                unsafe { code.run(m, false) }
+            }
+        };
+        for y in 0..263 {
+            let (steps, budget) = if m.slave { (16, 106) } else { (1, 1700) };
+            for j in 0..steps {
+                let line = if j == 0 { y } else { 263 };
+                run(m, 0, budget, line);
+                run(m, 1, budget, line);
+            }
+            run(m, 2, 716, y);
+            if m.audio.fx.pending {
+                unsafe { code.run(m, true) };
+                m.finish_fx()
+            }
+            run(m, 3, 850, y);
+            if m.error != 0 {
+                break;
+            }
         }
-    };
-    for y in 0..263 {
-        let (steps, budget) = if stat(10) != 0 { (16, 106) } else { (1, 1700) };
-        for j in 0..steps {
-            let line = if j == 0 { y } else { 263 };
-            run(0, budget, line);
-            run(1, budget, line);
-        }
-        run(2, 716, y);
-        let p = effect_ptr();
-        if p != 0 {
-            unsafe { code.run(p, true) };
-            finish_fx()
-        }
-        run(3, 850, y);
-        if stat(0) != 0 {
-            break;
-        }
-    }
+    });
 }
 
 // Only use private, app-owned storage. Authenticate before mapping any bytes.
@@ -146,7 +147,7 @@ fn compile(mut file: File, rom: &[u8], dir: &Path, inspect: bool) -> Result<bool
         });
         let name: String = key.iter().map(|b| format!("{b:02x}")).collect();
         let id = format!(
-            "arm-v1-{}-{inspect}-{pass}-{count}-{name}",
+            "arm-v2-{}-{inspect}-{pass}-{count}-{name}",
             env!("CARGO_PKG_VERSION")
         );
         let path = cache.join(format!("{id}.aot"));
