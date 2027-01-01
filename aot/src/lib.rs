@@ -112,6 +112,10 @@ pub fn key() -> *const u8 {
     with(|m| m.p.key.as_ptr())
 }
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
+pub fn program_id() -> *const u8 {
+    with(|m| m.p.program_id.as_ptr())
+}
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub fn compile() -> usize {
     with(|m| {
         m.output = m.p.compile();

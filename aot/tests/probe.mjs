@@ -626,6 +626,63 @@ for (const filename of process.argv.slice(2)) {
         assert.equal(read(0x25e08000), 0x001f001f);
         assert.equal(read(0x25e08004), 0x7c007c00);
         break;
+      case "chain.iso": {
+        // Count the actual host dispatches, including the final budget check.
+        let calls = 0;
+        const { run } = (
+          await WebAssembly.instantiate(compiled, {
+            rt: {
+              ...rt,
+              link(p) {
+                calls++;
+                return rt.link(p);
+              },
+            },
+          })
+        ).exports;
+        const slice = (word, cycles, addr, value, trace = 0) => {
+          rt.input(0, trace);
+          const p = rt.prepare(0, cycles, 263, 0);
+          const view = new DataView(rt.memory.buffer, p);
+          view.setUint32(0, value, true);
+          view.setUint32(4, addr, true);
+          view.setUint32(88, 0x06004000 + 2 * word, true);
+          view.setInt32(96, cycles, true);
+          const before = st(3);
+          calls = 0;
+          run(p);
+          assert.equal(st(0), 0);
+          assert.equal(view.getInt32(96, true), 0);
+          return [calls, st(3) - before, st(1), st(16)];
+        };
+        const addr = 0x06004100;
+        assert.deepEqual(slice(0, 12, addr, 0), [2, 10, 0x06004016, 46]);
+        assert.equal(read(addr), 46);
+        assert.deepEqual(slice(0, 12, addr, 0, 1), [3, 10, 0x06004016, 46]);
+        assert.deepEqual(slice(2, 10, addr, 100), [2, 8, 0x06004016, 141]);
+        assert.deepEqual(slice(0, 7, addr, 0), [2, 6, 0x0600400e, 18]);
+        for (const a of [addr, 0x26004101, 0x060041ff]) {
+          for (const [i, size] of [1, 2, 4].entries()) {
+            slice(13 + i, 2, a, 0xabcd89ef);
+            assert.equal(
+              read(a, size),
+              [0xffffffef, 0xffff89ef, 0xabcd89ef][i],
+            );
+          }
+          slice(16, 6, a, 0);
+          assert.deepEqual(
+            [st(18), st(19), st(20)],
+            [0xffffffab, 0xffffabcd, 0xabcd89ef],
+          );
+        }
+        // Write a code page from generated code. Even a change outside
+        // the target suffix must disable direct links until revalidation.
+        slice(13, 2, 0x060040f0, 1);
+        assert.deepEqual(slice(0, 12, addr, 0), [3, 10, 0x06004016, 46]);
+        slice(13, 2, 0x060040f0, 0);
+        assert.deepEqual(slice(0, 12, addr, 0), [2, 10, 0x06004016, 46]);
+        break;
+      }
       case "branch.iso":
         assert.equal(st(16), 4);
         break;
@@ -638,6 +695,21 @@ for (const filename of process.argv.slice(2)) {
         assert.equal(rt.mread(0x188, 2), 0x4567);
         assert.equal(rt.mread(0x180, 4), 42);
         assert.equal(rt.mread(0x184, 4) >>> 0, 0x80000000);
+        // The third instruction is six bytes long. A late
+        // patch to its last byte must break the chain before the store.
+        for (const patch of [false, true]) {
+          const p = rt.prepare(2, 30, 263, 0);
+          const view = new DataView(rt.memory.buffer, p);
+          view.setUint32(88, 0x100, true);
+          view.setInt32(96, 30, true);
+          rt.mwrite(0x180, 0, 4);
+          if (patch) rt.mwrite(0x109, 0x90, 1);
+          const before = st(194);
+          g.run(p);
+          assert.equal(st(194) - before, patch ? 2 : 3);
+          assert.equal(rt.mread(0x180, 4), patch ? 0 : 42);
+          assert.equal(st(193), patch ? 1 : 0);
+        }
         break;
       default:
         throw Error("Unknown fixture");

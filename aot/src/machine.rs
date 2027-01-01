@@ -24,6 +24,13 @@ pub struct Cpu {
     pub budget: i32,
     pub asleep: bool,
     pub count: u64,
+    // Absolute Wasm memory addresses valid for one slice.
+    pub ram_base: u32,
+    pub credit: u32,
+    pub pages: u32,
+    pub records: u32,
+    pub fault: u32,
+    pub initial: u32,
 }
 impl Cpu {
     fn fold(&mut self, kind: Spin, len: u32, ram: &[u8], cpu: usize) {
@@ -953,10 +960,24 @@ impl Machine {
     fn line_cycle(&self) -> u32 {
         (self.line_credit - self.cpus[self.active].budget).clamp(0, 1699) as u32
     }
-    pub fn begin_slice(&mut self) {
+    // The machine stays boxed and its RAM and code vectors retain their
+    // allocations while the generated module owns the slice. Its ABI uses
+    // Wasm32 addresses even when a native host emits the module.
+    fn begin_slice(&mut self) {
+        self.cpus[self.active].ram_base =
+            self.ram
+                .as_mut_ptr()
+                .wrapping_add(if self.active == 2 { SOUND } else { HIGH }) as u32;
         if self.active < 2 && !self.tracing && self.watch == 0 && self.boot.is_none() {
-            self.start.begin(&self.cpus[self.active]);
+            let c = &mut self.cpus[self.active];
+            c.pages = self.p.validated.as_mut_ptr().wrapping_add(HIGH / 256) as u32;
+            c.records = self.p.entries.as_ptr().wrapping_add(HIGH / 2) as u32;
+            c.credit = std::ptr::addr_of_mut!(self.start.credit) as u32;
+            c.fault = std::ptr::addr_of!(self.error) as u32;
+            c.initial = c.pc();
+            self.start.begin(c);
         } else {
+            self.cpus[self.active].pages = 0;
             self.start.cancel();
         }
     }

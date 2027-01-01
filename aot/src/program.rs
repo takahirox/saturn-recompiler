@@ -19,11 +19,12 @@ pub struct Program {
     blocks: Vec<(Vec<u16>, usize)>,
     variants: HashMap<usize, (u32, usize, u16)>,
     copies: HashMap<usize, Vec<(usize, usize)>>,
-    entries: Vec<u32>,
-    validated: Vec<u8>,
+    pub(crate) entries: Vec<u32>,
+    pub(crate) validated: Vec<u8>,
     aliases: Vec<u32>,
     originals: Vec<u8>,
     reverse: Vec<Vec<u32>>,
+    pub program_id: [u8; 32],
     pub key: [u8; 32],
 }
 // Only the indicated suffix of an already verified block can be folded.
@@ -454,6 +455,8 @@ impl Program {
             ..Self::default()
         };
         let mut hash = Sha256::new();
+        // Preserve the existing replay identifier across code generation
+        // changes that leave the guest program and its timing intact.
         hash.update(b"orbit-rust-abi-14");
         p.effects = effects.to_vec();
         p.coefficients = effects
@@ -604,11 +607,56 @@ impl Program {
             }
         }
         p.spins = p.blocks.iter().map(|(w, _)| Spin::detect(w)).collect();
-        p.key = hash.finalize().into();
+        p.program_id = hash.finalize().into();
+        // The cache key also binds the generated code to the runtime ABI.
+        // Version 15 adds direct access to the per-slice CPU fields.
+        p.key = Sha256::new()
+            .chain_update(b"orbit-rust-abi-15")
+            .chain_update(p.program_id)
+            .finalize()
+            .into();
         p
     }
     pub fn count(&self) -> usize {
         self.blocks.len()
+    }
+    // One function may represent the same code at several addresses.
+    // Record one prediction per exit only when the known targets agree.
+    // A packed entry contains the block ID, entry word and suffix length.
+    // Spin targets keep their specialized accounting in Machine::link.
+    fn edges(&self) -> Vec<[u32; 2]> {
+        let mut links = vec![[0; 2]; self.blocks.len()];
+        for (pc, &rec) in self.entries[HIGH / 2..END / 2].iter().enumerate() {
+            if rec & 1023 >= 32 || rec & 31 == 0 {
+                continue;
+            }
+            let id = (rec >> 10) as usize;
+            let (words, n) = &self.blocks[id];
+            for (k, delta) in emit::successors(words, *n).iter().enumerate() {
+                let Some(dst) = delta.and_then(|d| pc.checked_add_signed(d)) else {
+                    continue;
+                };
+                if dst >= (END - HIGH) / 2 {
+                    continue;
+                }
+                let next = self.entries[HIGH / 2 + dst];
+                if next & 31 == 0 || self.spins[(next >> 10) as usize] != Spin::None {
+                    continue;
+                }
+                let slot = &mut links[id][k];
+                if *slot == 0 {
+                    *slot = next;
+                } else if *slot != next {
+                    *slot = u32::MAX;
+                }
+            }
+        }
+        for slot in links.iter_mut().flatten() {
+            if *slot == u32::MAX {
+                *slot = 0;
+            }
+        }
+        links
     }
     pub fn compile(&self) -> Vec<u8> {
         emit::compile(
@@ -617,6 +665,7 @@ impl Program {
                 .iter()
                 .map(|(words, n)| (words.as_slice(), *n))
                 .collect::<Vec<_>>(),
+            &self.edges(),
             &self.drivers,
             self.audio_bytes,
             &self.dsp,
@@ -914,4 +963,23 @@ fn page_validation_never_covers_another_page() {
     assert!(p.link(start + 2, &ram).is_some());
     p.invalidate_all();
     assert_eq!(p.validated[HIGH / 256 + 1], 0);
+}
+
+#[test]
+fn direct_calls_require_consistent_targets_and_preserve_poll_folding() {
+    let image = |target: u16| {
+        [0xa000u16, 9, target, 0x2102, 0xaffe, 9]
+            .into_iter()
+            .flat_map(u16::to_be_bytes)
+            .collect::<Vec<_>>()
+    };
+    let one = image(0xe001);
+    let two = image(0xe002);
+    let p = Program::new(&[(HIGH, &one)], vec![], &[], &[]);
+    let edges = p.edges();
+    let target = p.entries[HIGH / 2 + 2];
+    assert_eq!(edges[0], [target, 0]);
+    assert_eq!(edges[(target >> 10) as usize], [0, 0]);
+    let p = Program::new(&[(HIGH, &one), (HIGH + 32, &two)], vec![], &[], &[]);
+    assert_eq!(p.edges()[0], [0, 0]);
 }

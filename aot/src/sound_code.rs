@@ -6,15 +6,89 @@ const B: u32 = 2;
 const R: u32 = 3;
 const ADDR: u32 = 4;
 const TEMP: u32 = 5;
-const RD: u32 = 6;
-const WR: u32 = 7;
 const CC: u32 = 8;
 const BAD: u32 = 9;
+
+struct Links<'a> {
+    driver: &'a crate::program::Driver,
+    first: u32,
+    guard: u32,
+}
+
 struct Stream<'a> {
     data: &'a [u8],
     pc: usize,
+    links: Option<Links<'a>>,
 }
+impl Links<'_> {
+    fn try_call(&self, f: &mut Function, dst: usize) {
+        let Some(&(size, _)) = self.driver.layout.get(dst / 2) else {
+            return;
+        };
+        let len = size as usize;
+        if !dst.is_multiple_of(2)
+            || !matches!(len, 2 | 4 | 6)
+            || dst + len > self.driver.image.len()
+        {
+            return;
+        }
+        let data = &self.driver.image[dst..dst + len];
+        let op = u16::from_be_bytes([data[0], data[1]]);
+        // NOP pairs and mutable MOVE.W parameters use the dispatcher's
+        // alternate layout rules.
+        if op == 0x4e71 || op & 0xf1ff == 0x303c {
+            return;
+        }
+        w!(f;{LocalGet(0)} (dst));
+        if len >= 4 {
+            w!(f;(i32::from_le_bytes(data[..4].try_into().unwrap())));
+        }
+        if len != 4 {
+            w!(f;(u16::from_le_bytes(data[len-2..].try_into().unwrap())));
+        }
+        w!(f;{Call(self.guard + (size as u32 / 2 - 1))} {If(BlockType::Empty)}
+            {LocalGet(0)} {Call(self.first + (dst / 2) as u32)} Return End);
+    }
+}
+
+// One helper per instruction length. Compare the live bytes in Wasm
+// memory order, including extension words, before committing any state.
+pub(super) fn guard(len: usize) -> Function {
+    use crate::machine::Cpu;
+    use std::mem::offset_of;
+    let budget = offset_of!(Cpu, budget) as u32 / 4;
+    let sound = offset_of!(Cpu, ram_base) as u32 / 4;
+    let count = offset_of!(Cpu, count) as u32 / 4;
+    let at = |offset| MemArg {
+        offset,
+        align: 1,
+        memory_index: 0,
+    };
+    let mut f = Function::new([]);
+    w!(f;{Block(BlockType::Empty)} [budget] (1) I32Sub (SOUND_CYCLES) I32GeU {BrIf(0)});
+    if len >= 4 {
+        w!(f;[sound] {LocalGet(1)} I32Add {I32Load(at(0))} {LocalGet(2)} I32Ne {BrIf(0)});
+    }
+    if len != 4 {
+        w!(f;[sound] {LocalGet(1)} I32Add {I32Load16U(at((len-2) as u64))} {LocalGet(if len==2 {2} else {3})} I32Ne {BrIf(0)});
+    }
+    set!(f,budget;[budget] (10) I32Sub);
+    set!(f,PC;{LocalGet(1)});
+    w!(f;{LocalGet(0)} {LocalGet(0)} {I64Load(mem(count))} {I64Const(1)} I64Add {I64Store(mem(count))}
+      (1) Return End (0) End);
+    f
+}
+
 impl Stream<'_> {
+    // Resolve a constant edge at compile time. Dynamic destinations and
+    // patches still go to the checked dispatcher. Each call consumes ten
+    // cycles, so a normal slice can contain at most 72 nested instructions.
+    fn edge(&self, f: &mut Function, dst: usize) {
+        if let Some(links) = &self.links {
+            links.try_call(f, dst);
+        }
+        w!(f;(dst) Return)
+    }
     fn word(&mut self) -> u32 {
         let p = self.pc;
         self.pc += 2;
@@ -95,7 +169,7 @@ fn read(f: &mut Function, c: &mut Stream, m: u32, s: u32, t: u32) -> Option<()> 
         w!(f;(c.imm(s)))
     } else {
         ea(f, c, m, s)?;
-        w!(f;{LocalTee(ADDR)} (s) {Call(RD)})
+        w!(f;{LocalTee(ADDR)} {LocalGet(0)} {Call(SOUND_READ + s.trailing_zeros())})
     }
     w!(f;{LocalSet(t)});
     Some(())
@@ -113,7 +187,7 @@ fn store(f: &mut Function, c: &mut Stream, m: u32, s: u32, reuse: bool) -> Optio
         } else {
             ea(f, c, m, s)?
         }
-        w!(f;{LocalGet(R)} (s) {Call(WR)})
+        w!(f;{LocalGet(R)} {LocalGet(0)} {Call(SOUND_WRITE + s.trailing_zeros())})
     }
     Some(())
 }
@@ -139,7 +213,7 @@ fn cc(f: &mut Function, s: u32, k: u32) {
 }
 fn push(f: &mut Function) {
     set!(f,15;[15] (4) I32Sub);
-    w!(f;[15] {LocalGet(R)} (4) {Call(WR)})
+    w!(f;[15] {LocalGet(R)} {LocalGet(0)} {Call(SOUND_WRITE + 2)})
 }
 fn translate(f: &mut Function, c: &mut Stream) -> Option<()> {
     let pc = c.pc;
@@ -163,7 +237,7 @@ fn translate(f: &mut Function, c: &mut Stream) -> Option<()> {
                 // #imm,Dn. Only the data word is live, not the opcode or EA.
                 let addr = c.pc;
                 c.word();
-                w!(f;(addr) (2) {Call(RD)} {LocalSet(R)})
+                w!(f;(addr) {LocalGet(0)} {Call(SOUND_READ + 1)} {LocalSet(R)})
             } else {
                 read(f, c, m, z, R)?;
             }
@@ -184,11 +258,12 @@ fn translate(f: &mut Function, c: &mut Stream) -> Option<()> {
                 push(f)
             }
             if test > 1 {
-                w!(f;(dst) (c.pc));
                 cond(f, test);
-                w!(f;Select Return)
+                w!(f;{If(BlockType::Empty)});
+                c.edge(f, dst as usize);
+                w!(f;End)
             } else {
-                w!(f;(dst) Return)
+                c.edge(f, dst as usize);
             }
         }
         7 if op & 256 == 0 => {
@@ -199,10 +274,10 @@ fn translate(f: &mut Function, c: &mut Stream) -> Option<()> {
         4 if op == 0x4e71 => (),
         4 if op == 0x4e75 || op == 0x4e73 => {
             if op == 0x4e73 {
-                set!(f,SR;[15] (2) {Call(RD)});
+                set!(f,SR;[15] {LocalGet(0)} {Call(SOUND_READ + 1)});
                 set!(f,15;[15] (2) I32Add)
             }
-            w!(f;[15] (4) {Call(RD)});
+            w!(f;[15] {LocalGet(0)} {Call(SOUND_READ + 2)});
             set!(f,15;[15] (4) I32Add);
             w!(f;Return)
         }
@@ -224,7 +299,7 @@ fn translate(f: &mut Function, c: &mut Stream) -> Option<()> {
                 set!(f,15;[15] (c.disp()) I32Add)
             } else {
                 set!(f,15;[reg]);
-                set!(f,reg;[15] (4) {Call(RD)});
+                set!(f,reg;[15] {LocalGet(0)} {Call(SOUND_READ + 2)});
                 set!(f,15;[15] (4) I32Add)
             }
         }
@@ -245,7 +320,7 @@ fn translate(f: &mut Function, c: &mut Stream) -> Option<()> {
             }
         }
         4 if op & 0xfb80 == 0x4880 => {
-            let z = if op & 64 != 0 { 4 } else { 2 };
+            let z: u32 = if op & 64 != 0 { 4 } else { 2 };
             if m < 8 {
                 w!(f;[m]);
                 sign(f, z / 2);
@@ -272,9 +347,9 @@ fn translate(f: &mut Function, c: &mut Stream) -> Option<()> {
                         w!(f;{LocalGet(ADDR)} (z) I32Sub {LocalSet(ADDR)})
                     }
                     if op & 1024 == 0 {
-                        w!(f;{LocalGet(ADDR)} [reg] (z) {Call(WR)})
+                        w!(f;{LocalGet(ADDR)} [reg] {LocalGet(0)} {Call(SOUND_WRITE + z.trailing_zeros())})
                     } else {
-                        w!(f;{LocalGet(0)} {LocalGet(ADDR)} (z) {Call(RD)});
+                        w!(f;{LocalGet(0)} {LocalGet(ADDR)} {LocalGet(0)} {Call(SOUND_READ + z.trailing_zeros())});
                         sign(f, z);
                         w!(f;{I32Store(mem(reg))})
                     }
@@ -322,7 +397,9 @@ fn translate(f: &mut Function, c: &mut Stream) -> Option<()> {
                 cond(f, test);
                 w!(f;I32Eqz {If(BlockType::Empty)} [r] (1) I32Sub {LocalSet(R)});
                 store(f, c, r, 2, false)?;
-                w!(f;[r] (65535) I32And (65535) I32Ne {If(BlockType::Empty)} (dst) Return End End)
+                w!(f;[r] (65535) I32And (65535) I32Ne {If(BlockType::Empty)});
+                c.edge(f, dst as usize);
+                w!(f;End End)
             } else {
                 w!(f;(0));
                 cond(f, test);
@@ -505,15 +582,28 @@ fn translate(f: &mut Function, c: &mut Stream) -> Option<()> {
     }
     Some(())
 }
-pub(super) fn body(data: &[u8], pc: usize) -> Function {
+pub(super) fn body(driver: &crate::program::Driver, pc: usize, first: u32, guard: u32) -> Function {
+    let data = &driver.image;
     let mut f = Function::new([(5, I32)]);
-    let mut c = Stream { data, pc };
+    let mut c = Stream {
+        data,
+        pc,
+        links: Some(Links {
+            driver,
+            first,
+            guard,
+        }),
+    };
     if translate(&mut f, &mut c).is_none() || c.pc > data.len() {
         f = Function::new([]);
         w!(f;(pc) {Call(BAD)} End);
         return f;
     }
-    w!(f;(c.pc) End);
+    let op = u16::from_be_bytes([data[pc], data[pc + 1]]);
+    if !matches!(op, 0x4e75 | 0x4e73) && op & 0xff80 != 0x4e80 && op & 0xfe00 != 0x6000 {
+        c.edge(&mut f, c.pc);
+    }
+    w!(f;End);
     f
 }
 
@@ -521,7 +611,11 @@ pub(crate) fn plan(data: &[u8]) -> Vec<(u8, bool)> {
     (0..data.len() / 2)
         .map(|i| {
             let pc = i * 2;
-            let mut c = Stream { data, pc };
+            let mut c = Stream {
+                data,
+                pc,
+                links: None,
+            };
             let mut f = Function::new([(5, I32)]);
             let _ = translate(&mut f, &mut c);
             // Drivers may disable a word-displacement BSR by replacing it

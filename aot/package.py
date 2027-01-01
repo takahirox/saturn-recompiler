@@ -34,7 +34,7 @@ third = "\n".join(line.rstrip() for line in "\n".join(notices).split("\n")).enco
 from site_assets import ASSETS as web, WEB
 source = "Cargo.toml Cargo.lock cargo.sh build.sh test.sh package.py serve.py README.md CHD-LICENSE.md".split()
 source += ["examples/analyze.rs", "examples/locate.rs"]
-source += ["src/"+n+".rs" for n in "cartridge cd disc dsp dsp_code emit fx fx_code lib machine program sound sound_code video".split()]
+source += ["src/"+n+".rs" for n in "cartridge cd disc dsp dsp_code emit fx fx_code lib machine program registers sound sound_code video".split()]
 source += ["site_assets.py", "isolate.js"] + ["web/"+name for name in WEB]
 source += ["tests/"+n for n in "pages.mjs replay.mjs audio.mjs signal.mjs browser.mjs cue.mjs fixture.py probe.mjs".split()]
 manifest = []

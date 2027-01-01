@@ -205,7 +205,7 @@ export async function start(
   try {
     for (;;) {
       const key =
-        "boot-v12/" +
+        "boot-v13/" +
         (cartridge ? "cart-" + cartridge + "/" : "") +
         passes +
         "/" +
@@ -274,7 +274,7 @@ export async function start(
 
   const st = (i) => rt.stat(i) >>> 0;
   const info = {
-    program: Array.from(bytes(rt, rt.key(), 32), (n) =>
+    program: Array.from(bytes(rt, rt.program_id(), 32), (n) =>
       n.toString(16).padStart(2, "0"),
     ).join(""),
     ms: performance.now() - t,
