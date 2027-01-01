@@ -26,3 +26,4 @@ libc = "0.2"
 wasmparser = {version="0.245.1", default-features=false, features=["std"]}
 hmac = "0.12"
 sdl2 = {version="0.38", optional=true}
+rayon = "1.12"

@@ -5,6 +5,62 @@ const BG: usize = 0x100000;
 const PAL: usize = 0x180000;
 const V: usize = 0x181000;
 struct View<'a>(&'a [u8]);
+#[cfg(all(target_arch = "aarch64", unix))]
+fn render_pool() -> Option<rayon::ThreadPool> {
+    // Leave a core for the CPU scheduler. Bound contention on phones and
+    // keep the worker threads local to the lifetime of the render thread.
+    let cpus = std::thread::available_parallelism().ok()?.get();
+    if cpus < 3 {
+        return None;
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads((cpus - 1).min(3))
+        .thread_name(|i| format!("vdp2-{i}"))
+        .build()
+        .ok()
+}
+
+// VDP1 rasterization and interlaced framebuffer history finish before
+// composition. Each band then reads the same snapshot and sprite plane.
+// Keep adjacent even/odd scanlines together for rotation row reuse.
+fn compose_rows<T>(
+    pixels: &mut [u32],
+    w: usize,
+    h: usize,
+    scratch: fn() -> T,
+    draw: impl Fn(usize, &mut [u32], &mut T) + Sync,
+) {
+    let pixels = &mut pixels[..w * h];
+    let band = |start: usize, dst: &mut [u32]| {
+        let mut buf = scratch();
+        for (i, row) in dst.chunks_exact_mut(w).enumerate() {
+            draw(start + i, row, &mut buf);
+        }
+    };
+    #[cfg(all(target_arch = "aarch64", unix))]
+    {
+        use rayon::prelude::*;
+        thread_local! {
+            static POOL: Option<rayon::ThreadPool> = render_pool();
+        }
+        let done = POOL.with(|pool| {
+            let Some(pool) = pool else { return false };
+            const LINES: usize = 16;
+            pool.install(|| {
+                pixels
+                    .par_chunks_mut(w * LINES)
+                    .enumerate()
+                    .for_each(|(i, dst)| band(i * LINES, dst))
+            });
+            true
+        });
+        if done {
+            return;
+        }
+    }
+    band(0, pixels)
+}
+
 #[inline]
 fn rgb(c: u16) -> u32 {
     let c = c as u32;
@@ -1568,7 +1624,6 @@ impl View<'_> {
             return false;
         }
         let back = (self.reg(0xac) & 7) * 0x20000 + self.reg(0xae) * 2;
-        let mut rotation = [0u32; 352];
         let encode = |sp| {
             self.sprite_dot(sp).map_or(0, |(priority, dot)| {
                 (priority as u32) << 24 | (dot.color & 0xffffff)
@@ -1581,9 +1636,8 @@ impl View<'_> {
                 *p = encode(i as u16)
             }
         }
-        for y in 0..h {
+        let draw = |y: usize, row: &mut [u32], rotation: &mut [u32; 352]| {
             let windows = self.windows(y, w >= 640);
-            let row = &mut pixels[y * w..(y + 1) * w];
             let sp = &sprite[y * w..(y + 1) * w];
             row.fill(0);
             windows.visible(self.reg(0xd4) >> 8, w, |range| {
@@ -1603,7 +1657,7 @@ impl View<'_> {
                 let tag = (l.priority as u32) << 24;
                 if l.index == 4 {
                     let shift = usize::from(w >= 640);
-                    if h < 448 || y % 2 == 0 {
+                    if h < 448 || y.is_multiple_of(2) {
                         let line = if h >= 448 { y / 2 } else { y };
                         self.rotation_row(line, l, &mut rotation[..w >> shift]);
                     }
@@ -1631,7 +1685,8 @@ impl View<'_> {
             for p in row.iter_mut() {
                 *p = if *p == 0 { under } else { *p | 0xff000000 }
             }
-        }
+        };
+        compose_rows(pixels, w, h, || [0u32; 352], draw);
         true
     }
     #[cfg(test)]
@@ -1723,9 +1778,9 @@ impl View<'_> {
         // the existing ordering and blend logic, but sample regular tile
         // and bitmap spans only once. Zero is transparent, all actual
         // colors have opaque alpha, including black.
-        let mut rows = [[0u32; 704]; 4];
+        let sprite = &*sprite;
         let sw_enabled = self.reg(0xe0) & 0x30 == 0x10 && (2..=7).contains(&(self.reg(0xe0) & 15));
-        for y in 0..h {
+        let draw = |y: usize, dst: &mut [u32], rows: &mut [[u32; 704]; 4]| {
             let colors = self.color_base(y >> usize::from(h >= 448));
             let mut row = base_layers;
             let layers = &mut row[..active];
@@ -1801,7 +1856,6 @@ impl View<'_> {
                 None
             };
             for (x, &sp) in sprite[y * w..(y + 1) * w].iter().enumerate() {
-                let i = y * w + x;
                 let sw = sw_enabled && sp & 0x8000 != 0;
                 let mut front = None;
                 let mut second = under;
@@ -1901,14 +1955,15 @@ impl View<'_> {
                     }
                 }
                 let top = front.unwrap_or(under);
-                pixels[i] = self.finish(
+                dst[x] = self.finish(
                     top,
                     second,
                     top.mix && !windows.hit(self.reg(0xd6) >> 8, x, sw),
                     colors,
                 );
             }
-        }
+        };
+        compose_rows(pixels, w, h, || [[0u32; 704]; 4], draw);
 
         ((w << 16) | h) as u32
     }
@@ -2329,6 +2384,33 @@ mod accuracy {
         assert_eq!(s.at(0, &v.layer(4), s.first), None);
         assert_eq!(s.at(1, &v.layer(4), s.coefficient(&v, 1)), Some((2047, 0)));
     }
+    #[test]
+    fn composition_keeps_rotation_pairs_and_absolute_line_numbers() {
+        for (w, h) in [(320, 224), (352, 240), (640, 512), (704, 448), (352, 34)] {
+            let mut pixels = vec![u32::MAX; w * h + 1];
+            compose_rows(
+                &mut pixels,
+                w,
+                h,
+                || usize::MAX,
+                |y, row, previous| {
+                    if y.is_multiple_of(2) {
+                        *previous = y;
+                    } else {
+                        assert_eq!(*previous, y - 1);
+                    }
+                    assert_eq!(row.len(), w);
+                    row.fill(y as u32);
+                },
+            );
+            assert_eq!(pixels[w * h], u32::MAX);
+            assert!(pixels[..w * h]
+                .iter()
+                .enumerate()
+                .all(|(i, &p)| p == (i / w) as u32));
+        }
+    }
+
     #[test]
     fn high_resolution_rotation_uses_field_lines_and_normal_dot_clock() {
         let mut d = vec![0; VIDEO_BYTES];
