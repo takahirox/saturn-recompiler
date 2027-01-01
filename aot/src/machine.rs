@@ -385,6 +385,20 @@ impl Machine {
             self.plots.shown.as_ptr()
         }
     }
+    // Native buffers can be filled directly from the completed draw list
+    // and live framebuffer, backgrounds and registers. Avoid staging the
+    // latter in the Wasm-compatible contiguous view first.
+    #[cfg(all(target_arch = "aarch64", unix))]
+    pub(crate) fn copy_video(&self, out: &mut [u8]) {
+        let live = &self.ram[VIDEO..VIDEO + VIDEO_BYTES];
+        if self.plots.shown.is_empty() {
+            out.copy_from_slice(live);
+            return;
+        }
+        let (list, rest) = out.split_at_mut(0x80000);
+        list.copy_from_slice(&self.plots.shown[..0x80000]);
+        rest.copy_from_slice(&live[0x80000..]);
+    }
     pub fn video_ptr(&mut self) -> *const u8 {
         if self.plots.shown.is_empty() {
             return self.ram[VIDEO..].as_ptr();
@@ -1033,24 +1047,28 @@ impl Machine {
     fn line_cycle(&self) -> u32 {
         (self.line_credit - self.cpus[self.active].budget).clamp(0, 1699) as u32
     }
-    // The machine stays boxed and its RAM and code vectors retain their
-    // allocations while the generated module owns the slice. Its ABI uses
-    // Wasm32 addresses even when a native host emits the module.
     fn begin_slice(&mut self) {
-        self.cpus[self.active].ram_base =
-            self.ram
-                .as_mut_ptr()
-                .wrapping_add(if self.active == 2 { SOUND } else { HIGH }) as u32;
-        if self.active < 2 && !self.tracing && self.watch == 0 && self.boot.is_none() {
-            let c = &mut self.cpus[self.active];
-            c.pages = self.p.validated.as_mut_ptr().wrapping_add(HIGH / 256) as u32;
-            c.records = self.p.entries.as_ptr().wrapping_add(HIGH / 2) as u32;
-            c.credit = std::ptr::addr_of_mut!(self.start.credit) as u32;
-            c.fault = std::ptr::addr_of!(self.error) as u32;
-            c.initial = c.pc();
-            self.start.begin(c);
+        let track = self.active < 2 && !self.tracing && self.watch == 0 && self.boot.is_none();
+        let cpu = &mut self.cpus[self.active];
+        // The Wasm guards use 32-bit addresses into fixed allocations.
+        // Native blocks receive the machine directly from orbit_slice.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let base = if self.active == 2 { SOUND } else { HIGH };
+            cpu.ram_base = self.ram.as_mut_ptr().wrapping_add(base) as u32;
+            if track {
+                cpu.pages = self.p.validated.as_mut_ptr().wrapping_add(HIGH / 256) as u32;
+                cpu.records = self.p.entries.as_ptr().wrapping_add(HIGH / 2) as u32;
+                cpu.credit = std::ptr::addr_of_mut!(self.start.credit) as u32;
+                cpu.fault = std::ptr::addr_of!(self.error) as u32;
+                cpu.initial = cpu.pc();
+            } else {
+                cpu.pages = 0;
+            }
+        }
+        if track {
+            self.start.begin(cpu);
         } else {
-            self.cpus[self.active].pages = 0;
             self.start.cancel();
         }
     }
@@ -2118,6 +2136,22 @@ fn only_work_ram_aliases_use_direct_access() {
         let expected = code(a).filter(|p| a < 0x40000000 && (LOW..END).contains(p));
         assert_eq!(work_ram(a), expected);
     }
+}
+
+#[cfg(all(target_arch = "aarch64", unix))]
+#[test]
+fn native_snapshot_joins_the_display_list_with_live_video_memory() {
+    let mut m = Machine::sound_unit(0);
+    let mut dst = vec![0; VIDEO_BYTES];
+    let live = &mut m.ram[VIDEO..VIDEO + VIDEO_BYTES];
+    live.fill(7);
+    m.copy_video(&mut dst);
+    assert!(dst.iter().all(|&byte| byte == 7));
+    m.plots.automatic(&m.ram[VIDEO..VIDEO + 0x80000]);
+    m.ram[VIDEO..VIDEO + VIDEO_BYTES].fill(9);
+    m.copy_video(&mut dst);
+    assert!(dst[..0x80000].iter().all(|&byte| byte == 7));
+    assert!(dst[0x80000..].iter().all(|&byte| byte == 9));
 }
 
 #[test]

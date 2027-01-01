@@ -147,7 +147,7 @@ fn compile(mut file: File, rom: &[u8], dir: &Path, inspect: bool) -> Result<bool
         });
         let name: String = key.iter().map(|b| format!("{b:02x}")).collect();
         let id = format!(
-            "arm-v3-{}-{inspect}-{pass}-{count}-{name}",
+            "arm-v5-{}-{inspect}-{pass}-{count}-{name}",
             env!("CARGO_PKG_VERSION")
         );
         let path = cache.join(format!("{id}.aot"));
@@ -264,7 +264,7 @@ pub fn field(f: u32, pad: u32, pcm: &mut [i16]) -> u32 {
 }
 pub fn snapshot(out: &mut [u8]) {
     with(|m| {
-        out.copy_from_slice(unsafe { std::slice::from_raw_parts(m.video_ptr(), VIDEO_BYTES) });
+        m.copy_video(out);
         out[0x1813f9] = 1;
     })
 }

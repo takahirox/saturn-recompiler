@@ -145,10 +145,43 @@ extern "C" fn guard6(_: u32, pc: u32, word: u32, tail: u32, m: &mut Machine) -> 
     sound_guard(m, pc, &bytes)
 }
 
+// Access width is known at translation time. Keep address decoding,
+// timing and write invalidation in the same Rust bus as the Web backend.
+extern "C" fn load_ram<const S: u32>(addr: u32, m: &mut Machine) -> u32 {
+    m.read(addr, S)
+}
+extern "C" fn store_ram<const S: u32>(addr: u32, v: u32, m: &mut Machine) {
+    m.write(addr, v, S)
+}
+extern "C" fn load_sound<const S: u32>(addr: u32, m: &mut Machine) -> u32 {
+    crate::mread_on(m, addr, S)
+}
+extern "C" fn store_sound<const S: u32>(addr: u32, v: u32, m: &mut Machine) {
+    crate::mwrite_on(m, addr, v, S)
+}
+
 // The last argument to a stateful import is the current machine.
 // The stack offset in orbit_slice is part of the native cache ABI.
 const MACHINE_SLOT: u32 = 344 / 8;
-const IMPORTS: [*const (); 13] = [
+const FIXED: u32 = 13;
+// Argument count (before the machine pointer) and result flag, in
+// table order. The last twelve imports encode four groups of widths.
+const SIGNATURES: [(u32, bool); FIXED as usize] = [
+    (2, true),
+    (3, false),
+    (1, true),
+    (3, false),
+    (4, false),
+    (3, true),
+    (2, true),
+    (3, false),
+    (5, true),
+    (1, true),
+    (3, true),
+    (3, true),
+    (4, true),
+];
+const IMPORTS: [*const (); FIXED as usize + 12] = [
     read as *const (),
     write as _,
     link as _,
@@ -162,6 +195,18 @@ const IMPORTS: [*const (); 13] = [
     guard2 as _,
     guard4 as _,
     guard6 as _,
+    load_ram::<1> as _,
+    load_ram::<2> as _,
+    load_ram::<4> as _,
+    store_ram::<1> as _,
+    store_ram::<2> as _,
+    store_ram::<4> as _,
+    load_sound::<1> as _,
+    load_sound::<2> as _,
+    load_sound::<4> as _,
+    store_sound::<1> as _,
+    store_sound::<2> as _,
+    store_sound::<4> as _,
 ];
 impl Code {
     // The cache stores byte offsets followed by position-independent code.
@@ -418,39 +463,29 @@ fn lower(
                 out.push(0x14000000);
             }
             Call { function_index: i } => {
-                // Replace Wasm linear-memory helpers with the normal bus
-                // callbacks. Their final parameter becomes the access width.
-                let i = if let Some(j) = i.checked_sub(crate::emit::HIGH_READ).filter(|j| *j < 12) {
-                    if bases & (1 << a) != 0 && out.last() == Some(&mov(a, 31)) {
-                        out.pop();
-                    }
-                    constant(out, a, 1 << (j % 3), false);
-                    [0, 1, 6, 7][(j / 3) as usize]
-                } else if i >= NATIVE_GUARD {
-                    10 + (i - NATIVE_GUARD)
-                } else if i >= 10 {
-                    return Err(INVALID);
-                } else {
-                    i
-                };
-                let &(n, returns) = [
-                    (2, true),
-                    (3, false),
-                    (1, true),
-                    (3, false),
-                    (4, false),
-                    (3, true),
-                    (2, true),
-                    (3, false),
-                    (5, true),
-                    (1, true),
-                    (3, true),
-                    (3, true),
-                    (4, true),
-                ]
-                .get(i as usize)
-                .ok_or(INVALID)?;
-                sp -= n;
+                let (i, n, returns) =
+                    if let Some(j) = i.checked_sub(crate::emit::HIGH_READ).filter(|j| *j < 12) {
+                        // Drop the Wasm register-base argument. The selected
+                        // import already encodes the operation and width.
+                        if sp == 0 || bases & (1 << a) == 0 {
+                            return Err(INVALID);
+                        }
+                        if out.last() == Some(&mov(a, 31)) {
+                            out.pop();
+                        }
+                        sp -= 1;
+                        let store = j / 3 % 2 != 0;
+                        (FIXED + j, 1 + u32::from(store), !store)
+                    } else {
+                        let i = match i {
+                            0..=9 => i,
+                            NATIVE_GUARD..NATIVE_FIRST => 10 + (i - NATIVE_GUARD),
+                            _ => return Err(INVALID),
+                        };
+                        let (n, returns) = SIGNATURES[i as usize];
+                        (i, n, returns)
+                    };
+                sp = sp.checked_sub(n).ok_or(INVALID)?;
                 for r in 0..sp {
                     out.push(0xf90003e0 | ((12 + r) << 10) | r)
                 }
@@ -658,4 +693,35 @@ fn sound_branches_validate_live_bytes_and_stop_on_cycle_debt() {
     assert_eq!((cpu.r[0], cpu.pc(), cpu.budget, cpu.count), (1, 2, 30, 5));
     assert!(!m.sound);
     assert_eq!(m.fault68, 1);
+}
+
+#[test]
+fn sound_links_check_all_extension_words() {
+    // MOVEQ #1,D0 / MOVE.L #$12345678,D0 / ADDI.W #2,D0
+    let image = [
+        0x70, 1, 0x20, 0x3c, 0x12, 0x34, 0x56, 0x78, 0x06, 0x40, 0, 2,
+    ];
+    let mut m = Machine::sound_unit(0);
+    m.p.add_driver(image.to_vec());
+    let raw = Code::compile(&m.p).unwrap();
+    let code = unsafe { Code::load(&raw, m.p.audio_bytes / 2 + 2).unwrap() };
+    m.active = 2;
+    for (patch, charged, result) in [
+        (None, 3, 0x1234567a),
+        (Some(7), 1, 1),
+        (Some(11), 2, 0x12345678),
+    ] {
+        m.cpus[2] = Default::default();
+        m.cpus[2].budget = 30;
+        m.sound = true;
+        m.fault68 = 0;
+        m.ram[crate::SOUND..crate::SOUND + image.len()].copy_from_slice(&image);
+        if let Some(i) = patch {
+            m.ram[crate::SOUND + i] ^= 1;
+        }
+        unsafe { code.run(&mut m, false) };
+        assert_eq!(m.cpus[2].count, charged);
+        assert_eq!(m.cpus[2].r[0], result);
+        assert_eq!(m.fault68, u32::from(patch.is_some()));
+    }
 }
