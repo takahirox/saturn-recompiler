@@ -147,6 +147,7 @@ export async function start(
   mode = 1,
   progress = () => {},
   cartridge = 0,
+  parallelAudio = false,
 ) {
   if (!crossOriginIsolated || typeof SharedArrayBuffer === "undefined")
     throw Error(
@@ -154,11 +155,14 @@ export async function start(
     );
   const { file, tracks } = await media(files);
   const reader = new FileReaderSync();
-  let rt;
+  let rt, sound, compiled;
   const runtime = await WebAssembly.compileStreaming(fetch("./orbit_aot.wasm"));
   rt = (
     await WebAssembly.instantiate(runtime, {
       env: {
+        audio_bridge(kind, end, count) {
+          return sound.publish(kind, end, count);
+        },
         read_at(offset, at, n) {
           const b = reader.readAsArrayBuffer(
             file.slice(offset >>> 0, (offset >>> 0) + n),
@@ -232,6 +236,7 @@ export async function start(
         rt.release();
         module = await WebAssembly.compile(raw);
       }
+      compiled = module;
       game = (await WebAssembly.instantiate(module, { rt })).exports;
       let more = false;
       if (passes < limits.length && (!cached || record.more)) {
@@ -272,7 +277,12 @@ export async function start(
     rt.finish_loader();
   }
 
-  const st = (i) => rt.stat(i) >>> 0;
+  if (parallelAudio) {
+    progress("Starting the audio processor…");
+    const { startSound } = await import("./transport.mjs");
+    sound = await startSound(runtime, compiled, rt);
+  }
+  const st = (i) => sound?.stat(i) ?? rt.stat(i) >>> 0;
   const info = {
     program: Array.from(bytes(rt, rt.program_id(), 32), (n) =>
       n.toString(16).padStart(2, "0"),
@@ -289,11 +299,13 @@ export async function start(
   let f = 0;
   function field(pad = 0) {
     advance(rt, game, f, pad);
+    sound?.finish();
     return ++f;
   }
   return {
     rt,
     runtime,
+    closeSound: () => sound?.close(),
     field,
     info,
     st,
@@ -347,7 +359,9 @@ export async function start(
     }),
     audio: (copy = true) => {
       if (!st(224)) return null;
-      const view = new Int16Array(rt.memory.buffer, st(199), st(224));
+      const view = sound
+        ? sound.pcm()
+        : new Int16Array(rt.memory.buffer, st(199), st(224));
       return copy ? view.slice() : view;
     },
   };
@@ -374,6 +388,9 @@ export async function renderer(runtime) {
   const v = (
     await WebAssembly.instantiate(runtime, {
       env: {
+        audio_bridge() {
+          throw Error("Unexpected audio access in renderer.");
+        },
         read_at() {
           return 0;
         },

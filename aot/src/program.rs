@@ -461,23 +461,7 @@ impl Program {
         // Preserve the existing replay identifier across code generation
         // changes that leave the guest program and its timing intact.
         hash.update(b"orbit-rust-abi-14");
-        p.effects = effects.to_vec();
-        p.coefficients = effects
-            .iter()
-            .map(|bytes| {
-                bytes
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, word)| (word[2] & 0x60 == 0x20).then_some(i as u8))
-                    .collect()
-            })
-            .collect();
-        p.external = effects
-            .iter()
-            .map(|bytes| crate::fx::has_external_input(bytes))
-            .collect();
+        p.add_effects(effects);
         hash.update((effects.len() as u32).to_le_bytes());
         for fx in effects {
             hash.update(fx)
@@ -492,14 +476,7 @@ impl Program {
         for image in drivers {
             hash.update((image.len() as u32).to_le_bytes());
             hash.update(&image);
-            let layout = emit::sound_code::plan(&image);
-            let base = p.audio_bytes / 2;
-            p.audio_bytes += image.len() & !1;
-            p.drivers.push(Driver {
-                image,
-                layout,
-                base,
-            });
+            p.add_driver(image);
         }
         let mut known = HashMap::new();
         for (base, bytes) in segments {
@@ -614,11 +591,40 @@ impl Program {
         // The cache key also binds the generated code to the runtime ABI.
         // Version 15 adds direct access to the per-slice CPU fields.
         p.key = Sha256::new()
-            .chain_update(b"orbit-rust-abi-15")
+            .chain_update(b"orbit-rust-abi-16")
             .chain_update(p.program_id)
             .finalize()
             .into();
         p
+    }
+    pub(crate) fn add_effects(&mut self, effects: &[Vec<u8>]) {
+        self.effects = effects.to_vec();
+        self.coefficients = effects
+            .iter()
+            .map(|bytes| {
+                bytes
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, word)| (word[2] & 0x60 == 0x20).then_some(i as u8))
+                    .collect()
+            })
+            .collect();
+        self.external = effects
+            .iter()
+            .map(|bytes| crate::fx::has_external_input(bytes))
+            .collect();
+    }
+    pub(crate) fn add_driver(&mut self, image: Vec<u8>) {
+        let layout = emit::sound_code::plan(&image);
+        let base = self.audio_bytes / 2;
+        self.audio_bytes += image.len() & !1;
+        self.drivers.push(Driver {
+            image,
+            layout,
+            base,
+        });
     }
     pub fn count(&self) -> usize {
         self.blocks.len()

@@ -1,5 +1,6 @@
 mod cartridge;
 mod cd;
+mod channel;
 pub mod disc;
 mod dsp;
 mod emit;
@@ -202,6 +203,20 @@ pub fn mac(_: u32, a: usize, b: usize, size: u32) {
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub fn prepare(cpu: usize, budget: i32, line: u32, field: u32) -> usize {
     with(|m| {
+        if cpu == 2 {
+            if m.port.width != 0 {
+                m.publish_line(line);
+                return 0;
+            }
+            if m.port.worker {
+                m.consume(line);
+                // A driver fault can stop CPU2 before the producer receives
+                // its next status reply. Consume each queued CD packet once.
+                if !m.sound && m.port.cd.is_some() {
+                    m.audio_tick(line);
+                }
+            }
+        }
         if m.error != 0 || cpu == 1 && !m.slave || cpu == 2 && !m.sound {
             return 0;
         }
@@ -221,7 +236,11 @@ pub fn prepare(cpu: usize, budget: i32, line: u32, field: u32) -> usize {
             m.audio.pcm.clear()
         }
         if cpu == 2 || (cpu == 0 && line < 263 && !m.sound && m.drive.playing) {
-            m.audio_tick(line)
+            if m.port.width != 0 {
+                m.send_cd(line, true);
+            } else {
+                m.audio_tick(line)
+            }
         }
         if cpu < 2 && line < 263 {
             m.line = line;
@@ -251,6 +270,8 @@ pub fn finish_fx() {
 pub fn stat(n: usize) -> u32 {
     with(|m| match n {
         0 => m.error,
+        253 => m.ram.as_ptr().wrapping_add(SOUND) as u32,
+        254 => m.irq,
         1 => m.cpus[0].pc(),
         2 => m.cpus[1].pc(),
         3 => m.cpus[0].count as u32,

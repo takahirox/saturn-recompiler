@@ -221,7 +221,7 @@ async function launch(replay) {
         s.executionMs.toFixed(1) +
         " ms average · " +
         s.longestMs.toFixed(1) +
-        " ms peak";
+        " ms peak" + (s.parallelAudio ? " · Parallel audio" : "");
       $("audio-rate").textContent = muted
         ? "Audio muted"
         : audio.state !== "running"
@@ -290,6 +290,7 @@ async function launch(replay) {
       bios,
       canvas,
       software: forceSoftware || $("renderer").value === "software",
+      parallelAudio: $("parallel-audio").checked,
       audioMemory: queue?.memory,
       mode: 1,
       cartridge,
@@ -600,6 +601,7 @@ for (const [id, apply] of [
   ["autoPause", () => {}],
   ["persist", () => {}],
   ["second", () => {}],
+  ["parallel-audio", () => {}],
   ["volume", updateVolume],
 ]) {
   const el = $(id),

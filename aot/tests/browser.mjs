@@ -14,6 +14,8 @@ for (const name of [
   "isolate.js",
   "engine.mjs",
   "worker.mjs",
+  "transport.mjs",
+  "sound.mjs",
   "render.mjs",
   "gpu.mjs",
   "orbit_aot.wasm",
@@ -67,6 +69,8 @@ try {
     "/app.webmanifest",
     "/isolate.js",
     "/worker.mjs",
+    "/transport.mjs",
+    "/sound.mjs",
     "/engine.mjs",
     "/render.mjs",
     "/gpu.mjs",
@@ -305,7 +309,13 @@ try {
   await page.goto(base + "/index.html");
   for (const twice of [false, true]) {
     if (!twice) await page.setInputFiles("#disc", "build/aot/colors.iso");
-    if (twice && !(await page.isVisible("#restart"))) await page.click("#more");
+    if (twice) {
+      await page.click("#more");
+      assert.equal(await page.isChecked("#parallel-audio"), false);
+      await page.check("#parallel-audio");
+      await page.click("#settings form button");
+      if (!(await page.isVisible("#restart"))) await page.click("#more");
+    }
     await page.click(twice ? "#restart" : "#launch");
     await page.waitForFunction(() =>
       document.querySelector("#stats").textContent.includes("Field"),
@@ -334,6 +344,10 @@ try {
     if (process.env.REQUIRE_GPU)
       assert(check.gpu, "WebGPU composition inactive");
     assert.equal(check.cache.includes("Reused cached Wasm"), twice);
+    assert.equal(
+      (await page.textContent("#execution-rate")).includes("Parallel audio"),
+      twice,
+    );
     assert.deepEqual(
       check.data,
       [255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255],

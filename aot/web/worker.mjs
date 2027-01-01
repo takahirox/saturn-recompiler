@@ -49,6 +49,7 @@ onmessage = async ({ data }) => {
       mode,
       (progress) => postMessage({ progress }),
       cartridge,
+      data.parallelAudio,
     );
     const powerMemory = cartridge === 1;
     let powerRevision = 0;
@@ -147,6 +148,7 @@ onmessage = async ({ data }) => {
     let saving;
     finish = async () => {
       paused = true;
+      engine.closeSound();
       await saving;
       flush();
       await saving;
@@ -307,6 +309,7 @@ onmessage = async ({ data }) => {
                 : submissionStats(intervals, drawn, resumed),
               backend: Atomics.load(flags, 2),
               gpuFrames: Atomics.load(flags, 3),
+              parallelAudio: data.parallelAudio,
               executionMs: work / measured,
               longestMs: longest,
               slotStarts,

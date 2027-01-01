@@ -563,6 +563,7 @@ pub fn compile(
     ty.ty().function([I32, I32, I32, I32], [I32]);
     ty.ty().function([], [I32]);
     ty.ty().function([], []);
+    ty.ty().function([I32, I32], []);
     module.section(&ty);
     let mut imports = ImportSection::new();
     imports.import(
@@ -618,6 +619,7 @@ pub fn compile(
     fs.function(4); // 68000 guard for two bytes
     fs.function(4); // four bytes
     fs.function(7); // six bytes
+    fs.function(10);
     module.section(&fs);
     let mut tables = TableSection::new();
     tables.table(TableType {
@@ -632,6 +634,7 @@ pub fn compile(
     exports.export("run", ExportKind::Func, RUN);
     exports.export("effects", ExportKind::Func, RUN + 1 + count as u32);
     exports.export("field", ExportKind::Func, RUN + 2 + count as u32);
+    exports.export("audio_range", ExportKind::Func, RUN + 7 + count as u32);
     module.section(&exports);
     let mut el = ElementSection::new();
     el.active(
@@ -675,6 +678,17 @@ pub fn compile(
     for len in [2, 4, 6] {
         code.function(&sound_code::guard(len));
     }
+    // Run only the statically compiled 68000 and SCSP effects for a
+    // contiguous interval. CPU2 preparation clocks the SCSP and mixers.
+    let mut a = Function::new([(1, I32)]);
+    w!(a;{Loop(BlockType::Empty)}
+        (2) (SOUND_CYCLES) {LocalGet(0)} (0) {Call(PREPARE)} {LocalTee(2)}
+        {If(BlockType::Empty)} {LocalGet(2)} {Call(RUN)} End
+        {Call(FX_PTR)} {LocalTee(2)} {If(BlockType::Empty)}
+        {LocalGet(2)} {Call(RUN+1+count as u32)} {Call(FINISH_FX)} End
+        {LocalGet(0)} (1) I32Add {LocalTee(0)} {LocalGet(1)} I32LtU {BrIf(0)}
+        End End);
+    code.function(&a);
     module.section(&code);
     module.finish()
 }

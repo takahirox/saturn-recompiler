@@ -151,6 +151,9 @@ try {
     document.querySelector("#stats").textContent.includes("Field"),
   );
   console.log("PASS play / sound / fullscreen / replay / step / reset");
+  await page.click("#more");
+  await page.check("#parallel-audio");
+  await page.click("#settings form button");
   await ctx.setOffline(true);
   const notices = await page.evaluate(async () => {
     const link = document.querySelector('#manual a[href="./THIRD-PARTY.txt"]');
@@ -172,7 +175,11 @@ try {
   assert.match(await page.innerText("#cache"), /Reused/);
   await page.click("#disc-clear");
   await page.waitForFunction(() => document.querySelector("#launch").disabled);
-  console.log("PASS offline media library and local Wasm cache");
+  assert.equal(await page.isChecked("#parallel-audio"), true);
+  assert.match(await page.textContent("#execution-rate"), /Parallel audio/);
+  console.log(
+    "PASS offline media library, parallel audio and local Wasm cache",
+  );
   await page.setInputFiles("#disc", "build/aot/backup.iso");
   await page.waitForFunction(() =>
     document.querySelector("#disc-state").textContent.includes("Session only"),

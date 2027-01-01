@@ -328,7 +328,10 @@ impl Machine {
             store(r, REG + off, pending | events | 0x400);
         }
         if word(r, REG + 0x2a) & word(r, REG + 0x2c) != 0 {
-            self.irq |= 64
+            self.irq |= 64;
+            if self.port.worker {
+                self.port.irq = (self.port.irq << 16) | (line + 1);
+            }
         }
         let pending = word(r, REG + 0x1e) & word(r, REG + 0x20);
         if pending != 0 {
@@ -447,8 +450,20 @@ impl Machine {
         }
         let fx = &mut self.audio.fx;
         fx.cd = [[0; 2]; 3];
-        let cd_active = self.drive.playing;
-        if cd_active && !self.drive.read_audio(&mut self.disc, &mut fx.cd[..count]) {
+        let cd_active = if self.port.worker {
+            if let Some(data) = self.port.cd.take() {
+                fx.cd = data;
+                true
+            } else {
+                false
+            }
+        } else {
+            self.drive.playing
+        };
+        if !self.port.worker
+            && cd_active
+            && !self.drive.read_audio(&mut self.disc, &mut fx.cd[..count])
+        {
             self.error = 9;
         }
         if cd_active {

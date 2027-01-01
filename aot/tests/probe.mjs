@@ -15,6 +15,9 @@ for (const filename of process.argv.slice(2)) {
   const rt = (
     await WebAssembly.instantiate(runtime, {
       env: {
+        audio_bridge() {
+          throw Error("Unexpected sound worker");
+        },
         read_at(off, at, n) {
           return fs.readSync(
             fd,

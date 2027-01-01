@@ -201,7 +201,7 @@
               >Reduce interlacing</span
             ></label
           >
-          <small>Rust / Wasm · 0.11.1</small>
+          <small>Rust / Wasm · 0.12.0</small>
         </div>
         <div id="diagnostics" tabindex="-1" hidden>
           <button id="step" disabled>Advance field</button>
@@ -319,7 +319,7 @@
       </dialog>
       <dialog id="settings">
         <form method="dialog">
-          <h2>Player settings <small id="version">v0.11.1</small></h2>
+          <h2>Player settings <small id="version">v0.12.0</small></h2>
           <button>Close</button>
         </form>
         <button class="update" id="update" hidden>Update and reload</button>
@@ -367,6 +367,14 @@
           for Start.
         </p>
         <h3>Playback</h3>
+        <label>
+          <input id="parallel-audio" type="checkbox" />
+          <span>Parallel audio on next start (experimental)</span>
+        </label>
+        <p>
+          Runs sound processing in a separate worker. Performance depends on
+          your device. Select Reset to apply. Turn off if playback stutters.
+        </p>
         <label id="small-volume"
           >Volume
           <input

@@ -68,6 +68,14 @@ pub fn be(b: &[u8]) -> u32 {
     u32::from_be_bytes(b[..4].try_into().unwrap())
 }
 impl Disc {
+    pub(crate) fn disconnected() -> Self {
+        let empty = std::io::Cursor::new(Vec::<u8>::new());
+        Self {
+            tracks: Vec::new(),
+            root: (0, 0),
+            data: Data::Raw(Source(BufReader::new(Box::new(empty))), 2048, 0),
+        }
+    }
     pub fn open(file: Box<dyn Media>) -> Res<Self> {
         let mut f = Source(BufReader::with_capacity(131072, file));
         let mut b = [0; 40];

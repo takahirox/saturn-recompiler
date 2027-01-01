@@ -1,3 +1,4 @@
+use crate::channel::{BUS_READ, BUS_WRITE, DSP_WRITE, POWER, RUNNING};
 use crate::{disc::*, emit::*, program::*};
 pub const VIDEO: usize = END;
 pub const VDP2: usize = VIDEO + 0x100000;
@@ -6,7 +7,7 @@ pub const VREG: usize = CRAM + 4096;
 const V1REG: usize = VREG + 512;
 const LINE_COLORS: usize = V1REG + 512;
 pub const SOUND: usize = LINE_COLORS + 256 * 16;
-const SCU: usize = SOUND + 0x81000;
+pub(crate) const SCU: usize = SOUND + 0x81000;
 const SMPC: usize = SCU + 512;
 pub const BUP: usize = SMPC + 256;
 const IO: usize = BUP + 65536;
@@ -221,6 +222,7 @@ impl LowRamTiming {
 }
 
 pub struct Machine {
+    pub port: crate::channel::Port,
     low_timing: [LowRamTiming; 2],
     start: SliceStart,
     line_credit: i32,
@@ -942,7 +944,38 @@ impl Machine {
         }
         let mut drive = crate::cd::Drive::new(total);
         drive.set_tracks(std::mem::take(&mut disc.tracks));
-        Ok(Self {
+        Ok(Self::assemble(
+            disc,
+            drive,
+            ram,
+            p,
+            cpus,
+            if mode == 1 { Some(img) } else { None },
+        ))
+    }
+    pub(crate) fn sound_unit(blocks: usize) -> Self {
+        let mut m = Self::assemble(
+            Disc::disconnected(),
+            Default::default(),
+            vec![0; TOTAL + 8],
+            Program::default(),
+            Default::default(),
+            None,
+        );
+        m.port.worker = true;
+        m.port.blocks = blocks;
+        m
+    }
+    fn assemble(
+        disc: Disc,
+        drive: crate::cd::Drive,
+        ram: Vec<u8>,
+        p: Program,
+        cpus: [Cpu; 3],
+        boot: Option<Image>,
+    ) -> Self {
+        Self {
+            port: Default::default(),
             dsp: Default::default(),
             revision: 0,
             slot: Default::default(),
@@ -961,7 +994,7 @@ impl Machine {
             dma: false,
             nmi: false,
             irq: 0,
-            boot: if mode == 1 { Some(img) } else { None },
+            boot,
             disc,
             p,
             ram,
@@ -982,7 +1015,7 @@ impl Machine {
             trace: [0; 128],
             ti: 0,
             tracing: false,
-        })
+        }
     }
     pub fn grant_slice(&mut self, budget: i32, line: u32) {
         // Both SH-2s share the same scanline. The scheduler grants either
@@ -1080,6 +1113,20 @@ impl Machine {
                 return u32::MAX;
             }
             return get(&self.ram, o, s);
+        }
+        if self.port.width != 0 {
+            if (SOUND..SCU).contains(&o) {
+                if self.active < 2 && !self.dma {
+                    self.cpus[self.active].budget -= if s == 4 { 48 } else { 24 };
+                }
+                if self.active != 3 {
+                    self.last_read = a;
+                }
+                return self.sound_access(BUS_READ, o - SOUND, s, 0);
+            }
+            if (SCU + 0xa1..SCU + 0xa8).contains(&o) {
+                self.sound_status()
+            }
         }
         if self.active == 3 {
             if o == CD || o == CD + 128 {
@@ -1184,6 +1231,28 @@ impl Machine {
             }
             set(&mut self.ram, o, v, s);
             return;
+        }
+        if self.port.width != 0 {
+            if (SOUND..SCU).contains(&o) {
+                if self.active != 3 && o < SOUND + 0x80000 {
+                    self.cpus[self.active].budget -= if s == 4 { 18 } else { 9 };
+                    self.last_write = a;
+                }
+                self.sound_access(
+                    if self.active == 3 {
+                        DSP_WRITE
+                    } else {
+                        BUS_WRITE
+                    },
+                    o - SOUND,
+                    s,
+                    v,
+                );
+                return;
+            }
+            if (SCU + 0xa1..SCU + 0xa8).contains(&o) {
+                self.sound_status()
+            }
         }
         // Track every bus writer, including both DMA controllers and the
         // DSP. The producer consumes these bits only for published fields.
@@ -1581,6 +1650,26 @@ impl Machine {
             self.ram[SMPC + 33 + 2 * i] = *v
         }
     }
+    pub(crate) fn reset_sound(&mut self) {
+        self.driver = self
+            .p
+            .drivers
+            .iter()
+            .position(|d| {
+                let entry = be(&d.image[4..]) as usize;
+                entry + 6 <= d.image.len()
+                    && d.image[4..8] == self.ram[SOUND + 4..SOUND + 8]
+                    && d.image[entry..entry + 6] == self.ram[SOUND + entry..SOUND + entry + 6]
+            })
+            .unwrap_or(0);
+        self.sound = true;
+        self.fault68 = 0;
+        let c = &mut self.cpus[2];
+        *c = Cpu::default();
+        c.r[15] = be(&self.ram[SOUND..]);
+        c.r[22] = be(&self.ram[SOUND + 4..]);
+        c.r[16] = 0x2700
+    }
     fn smpc(&mut self, cmd: u8) {
         self.ram[SMPC + 0x63] = 0;
         self.ram[SMPC + 0x5f] = cmd;
@@ -1603,33 +1692,20 @@ impl Machine {
                 r[VBR as usize] = 0x6000400
             }
             3 => self.slave = false,
-            6 => {
-                self.driver = self
-                    .p
-                    .drivers
-                    .iter()
-                    .position(|d| {
-                        let entry = be(&d.image[4..]) as usize;
-                        entry + 6 <= d.image.len()
-                            && d.image[4..8] == self.ram[SOUND + 4..SOUND + 8]
-                            && d.image[entry..entry + 6]
-                                == self.ram[SOUND + entry..SOUND + entry + 6]
-                    })
-                    .unwrap_or(0);
-                self.sound = true;
-                self.fault68 = 0;
-                let c = &mut self.cpus[2];
-                *c = Cpu::default();
-                c.r[15] = be(&self.ram[SOUND..]);
-                c.r[22] = be(&self.ram[SOUND + 4..]);
-                c.r[16] = 0x2700
+            6 | 7 if self.port.width != 0 => {
+                self.sound = cmd == 6;
+                self.sound_access(POWER, 0, 0, cmd as u32);
             }
+            6 => self.reset_sound(),
             7 => self.sound = false,
             14 | 15 => self.nmi = true,
             0x10 => {
                 if self.ram[SMPC + 1] & 1 == 0 {
                     self.peripheral();
                     return;
+                }
+                if self.port.width != 0 {
+                    self.sound = self.sound_access(RUNNING, 0, 0, 0) != 0
                 }
                 self.irq |= 128;
                 self.ram[SMPC + 0x61] = if self.ram[SMPC + 3] & 8 != 0 {
@@ -1708,6 +1784,9 @@ impl Machine {
                 self.ram[V1REG + 0x1fa] = 1;
             }
         }
+        if self.port.width != 0 {
+            self.sound_event()
+        }
         self.drive.tick();
         for ch in 0..3 {
             if self.done[ch] != 0 {
@@ -1760,6 +1839,7 @@ impl Machine {
             self.plots.automatic(&self.ram[VIDEO..]);
         }
         let mask = be(&self.ram[SCU + 0xa0..]);
+        self.port.latch = self.line;
         let status = be(&self.ram[SCU + 0xa4..]) | event | self.irq;
         set(&mut self.ram, SCU + 0xa4, status, 4);
         self.irq |= event & !mask;
@@ -1819,6 +1899,7 @@ impl Machine {
         }
         let pc = cpu.pc();
         if self.active == 2 {
+            let blocks = self.p.count() + self.port.blocks;
             let off = (pc & 0xffffff) as usize;
             let Some(driver) = self.p.drivers.get(self.driver) else {
                 self.fault68 = 1;
@@ -1833,7 +1914,7 @@ impl Machine {
             {
                 cpu.budget -= 8;
                 cpu.count += 2;
-                return (self.p.count() + self.p.audio_bytes / 2) as i32;
+                return (blocks + self.p.audio_bytes / 2) as i32;
             }
             let compare_end = if n == off + 4 && get(&driver.image, off, 2) & 0xf1ff == 0x303c {
                 off + 2
@@ -1853,7 +1934,7 @@ impl Machine {
             }
             cpu.budget -= 10;
             cpu.count += 1;
-            return (self.p.count() + driver.base + off / 2) as i32;
+            return (blocks + driver.base + off / 2) as i32;
         }
         if self.watch & 0x80000000 != 0 && pc == self.watch & 0x7ffffff {
             for i in [21, 0, 4, 5, 6, 7, 8, 9] {

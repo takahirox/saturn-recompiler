@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-WEB = "index.html app.css app.mjs controls.mjs storage.mjs worker.mjs render.mjs gpu.mjs engine.mjs mark.svg app.webmanifest".split()
+WEB = "index.html app.css app.mjs controls.mjs storage.mjs worker.mjs transport.mjs sound.mjs render.mjs gpu.mjs engine.mjs mark.svg app.webmanifest".split()
 ASSETS = WEB + ["orbit_aot.wasm", "THIRD-PARTY.txt", "isolate.js"]
 
 def build():
